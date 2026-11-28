@@ -8,12 +8,12 @@ It compiles to a single Go binary with zero third-party runtime dependencies. Re
 
 Most agent setups reuse one provider config for everything: TypeScript refactors, QuickBooks exports, tax returns, lab results. Without a boundary between them, one accidental file read or pasted snippet sends credentials, account numbers, SSNs, or medical records to a cloud inference API.
 
-Airlock splits traffic into explicit workflow profiles. By default, all profiles run in `cloud_gated` mode so harnesses can safely use cloud models with **reversible in-RAM sanitization** (replacing confidential data with `AIRLOCK_*` tokens outbound and restoring them locally on response) while hard-blocking live provider credentials (`secret`) and multimodal uploads. Any workflow can also be switched to `local_only` (loopback oMLX on `127.0.0.1:8000`, or via `/local/`) or `block_only` in `policy.json` or `airlock ui`:
+Airlock splits traffic into two default lanes—`cloud_gated` (reversible sanitization for coding & general cloud work) and `local_only` (loopback `oMLX` on `127.0.0.1:8000` for QBO/accounting, finance, health, and identity tool calls). Any workflow can also be switched in `policy.json` or `airlock ui`:
 
 | Workflow | Default mode | Cloud egress | Behavior |
 | --- | --- | --- | --- |
-| `coding`, `accounting`, `finance`, `health`, `identity`, `personal` (and `*-cloud`) | `cloud_gated` | Allowed after sanitization | Hard-blocks format-specific live secrets (`secret`) and multimodal uploads (`403`). Reversibly sanitizes contact PII (`pii_contact`), configured entities (`entity`), sensitive paths (`path`), identity docs (`identity`), health/PHI (`health`), financial data (`finance`, `finance_card`, `finance_account`), heuristic high-entropy strings (`secret_heuristic`), and `KEY=value` credential assignments (`secret_assignment`) in RAM, restoring them locally in responses. |
-| Any workflow set to `local_only` (or `/local/` provider) | `local_only` (opt-in) | Blocked | Routes exclusively to the local loopback backend (`127.0.0.1:8000`, oMLX). Hard-blocks live secrets. Fails closed with HTTP `503` if local inference is down. |
+| `coding`, `personal`, `accounting-cloud`, `personal-cloud` | `cloud_gated` | Allowed after sanitization | Hard-blocks format-specific live secrets (`secret`) and multimodal uploads (`403`). Reversibly sanitizes contact PII (`pii_contact`), configured entities (`entity`, `person`, `org`, `product`, `project`, `address`), sensitive paths (`path`), identity docs (`identity`), health/PHI (`health`), financial data (`finance`, `finance_card`, `finance_account`), heuristic high-entropy strings (`secret_heuristic`), and `KEY=value` credential assignments (`secret_assignment`) in the encrypted vault, restoring them locally in responses. |
+| `accounting`, `finance`, `health`, `identity` (or `/local/` provider) | `local_only` | Blocked | Routes exclusively to the local loopback backend (`127.0.0.1:8000`, oMLX) so direct QBO/ledger/medical MCP tool calls never leave the machine. Hard-blocks live secrets. Fails closed with HTTP `503` if local inference is down. |
 | Any workflow set to `block_only` | `block_only` (opt-in) | Allowed if clean | Disables redaction and rejects any request matching either `block_categories` or `redact_categories` with HTTP `403`. |
 
 On every `cloud_gated` request, hard-block content rules run before an upstream socket opens, so a prompt containing a live Stripe key, AWS key, PEM, or JWT returns `403`, while PII, financials, health records, identity docs, `.env` assignments, and heuristic strings are reversibly sanitized so cloud models never ingest raw confidential values and multi-turn agent sessions keep working.
@@ -104,7 +104,7 @@ flowchart TD
     ERR503["HTTP 503 Fail-closed\n(never spills to cloud)"]
 
     REQ --> W
-    W -->|"local_only\n(opt-in per workflow)\nor /local/ provider"| L1
+    W -->|"local_only\n(accounting, finance, health,\nidentity) or /local/ provider"| L1
     L1 -->|"Yes"| ERR403
     L1 -->|"No"| L2
     L2 -->|"Yes"| ERR403
@@ -112,7 +112,7 @@ flowchart TD
     L3 -->|"No"| ERR503
     L3 -->|"Yes"| GO_LOC
 
-    W -->|"cloud_gated / block_only\n(default for all workflows)"| C1
+    W -->|"cloud_gated / block_only\n(coding, personal, *-cloud)"| C1
     C1 -->|"No"| ERR403
     C1 -->|"Yes"| C2
     C2 -->|"Yes"| RED --> GO_CLD

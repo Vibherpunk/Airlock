@@ -117,8 +117,8 @@ func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
 	}{
 		{"card_luhn", "coding", `{"model":"gpt-5","messages":[{"role":"user","content":"Card 4532-0151-1283-0366"}]}`, []string{"4532", "0366"}},
 		{"db_password", "coding", `{"model":"gpt-5","messages":[{"role":"user","content":"DB_PASSWORD=SuperSecretPassword123!"}]}`, []string{"SuperSecretPassword123!"}},
-		{"ssn_identity", "identity", `{"model":"gpt-5","messages":[{"role":"user","content":"My SSN is 412-34-5678"}]}`, []string{"412-34-5678"}},
-		{"phi_mrn_health", "health", `{"model":"gpt-5","messages":[{"role":"user","content":"Patient MRN: 99482104 diagnosis ICD-10 E11.9"}]}`, []string{"99482104", "E11.9"}},
+		{"ssn_identity", "personal-cloud", `{"model":"gpt-5","messages":[{"role":"user","content":"My SSN is 412-34-5678"}]}`, []string{"412-34-5678"}},
+		{"phi_mrn_health", "personal-cloud", `{"model":"gpt-5","messages":[{"role":"user","content":"Patient MRN: 99482104 diagnosis ICD-10 E11.9"}]}`, []string{"99482104", "E11.9"}},
 	}
 	for i, tc := range redactedCases {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/"+tc.workflow+"/openai/v1/chat/completions", strings.NewReader(tc.body))
@@ -611,25 +611,25 @@ func TestDeterministicRoundTripSanitizationAndRehydration(t *testing.T) {
 	}{
 		{
 			name:     "identity_ssn_json",
-			workflow: "identity",
+			workflow: "coding",
 			prompt:   "Verify applicant SSN 412-34-5678 for Acme Holdings LLC",
 			secrets:  []string{"412-34-5678", "Acme Holdings LLC"},
 		},
 		{
 			name:     "health_mrn_icd10_json",
-			workflow: "health",
+			workflow: "personal-cloud",
 			prompt:   "Patient MRN: 99482104 with ICD-10 E11.9",
 			secrets:  []string{"99482104", "E11.9"},
 		},
 		{
 			name:     "finance_card_and_iban_json",
-			workflow: "finance",
+			workflow: "accounting-cloud",
 			prompt:   "Card 4532-0151-1283-0366 and IBAN DE89370400440532013000",
 			secrets:  []string{"4532-0151-1283-0366", "DE89370400440532013000"},
 		},
 		{
 			name:     "accounting_pii_and_env_sse",
-			workflow: "accounting",
+			workflow: "accounting-cloud",
 			prompt:   "Email jane.real@acme.io with DB_PASSWORD=SuperSecretPassword123! and /Users/alice/.gnupg/secring.gpg",
 			secrets:  []string{"jane.real@acme.io", "SuperSecretPassword123!", "/Users/alice/.gnupg/secring.gpg"},
 			stream:   true,

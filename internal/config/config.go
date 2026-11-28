@@ -169,6 +169,16 @@ func defaultCloudGatedWorkflow() WorkflowPolicy {
 	}
 }
 
+func defaultLocalOnlyWorkflow() WorkflowPolicy {
+	return WorkflowPolicy{
+		Mode:                ModeLocalOnly,
+		BlockCategories:     []string{"secret"},
+		RedactCategories:    nil,
+		AllowMultimodal:     true,
+		BlockSecretsOnLocal: true,
+	}
+}
+
 // DefaultPolicy returns a hardened fail-closed default policy tailored for
 // Amuse/Muse, Goose, and Hermes across coding, accounting, personal, health, identity, and finance.
 // Note: Local cloud-capable CLI bridges (such as :8011 antigravity_bridge running with filesystem tools)
@@ -206,13 +216,13 @@ func DefaultPolicy() *Policy {
 		},
 		Workflows: map[string]WorkflowPolicy{
 			"coding":           defaultCloudGatedWorkflow(),
-			"accounting":       defaultCloudGatedWorkflow(),
-			"accounting-cloud": defaultCloudGatedWorkflow(),
-			"finance":          defaultCloudGatedWorkflow(),
-			"health":           defaultCloudGatedWorkflow(),
-			"identity":         defaultCloudGatedWorkflow(),
 			"personal":         defaultCloudGatedWorkflow(),
+			"accounting-cloud": defaultCloudGatedWorkflow(),
 			"personal-cloud":   defaultCloudGatedWorkflow(),
+			"accounting":       defaultLocalOnlyWorkflow(),
+			"finance":          defaultLocalOnlyWorkflow(),
+			"health":           defaultLocalOnlyWorkflow(),
+			"identity":         defaultLocalOnlyWorkflow(),
 		},
 		CustomEntities: []CustomEntity{},
 		SensitivePaths: []string{

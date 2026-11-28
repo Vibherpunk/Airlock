@@ -12,15 +12,15 @@ Airlock splits traffic into explicit workflow profiles:
 
 | Workflow | Default mode | Cloud egress | Behavior |
 | --- | --- | --- | --- |
-| `coding` | `cloud_gated` | Allowed after checks | Hard-blocks secrets, identity docs, financial account/card data, health records, and multimodal uploads. Reversibly redacts configured entities, contact PII (`pii_contact`), and sensitive paths. |
+| `coding` | `cloud_gated` | Allowed after checks | Hard-blocks format-specific secrets (`secret`), identity docs, generic `finance` rules, health records, and multimodal uploads. Reversibly redacts configured entities, contact PII (`pii_contact`), sensitive paths (`path`), heuristic high-entropy strings (`secret_heuristic`), credential assignments (`secret_assignment`), payment cards (`finance_card`), and bank/tax accounts (`finance_account`). |
 | `accounting` | `local_only` | Blocked | Routes exclusively to the local loopback backend (`127.0.0.1:8000`, oMLX). Hard-blocks live secrets. Fails closed with HTTP `503` if local inference is down. |
 | `finance` | `local_only` | Blocked | Routes exclusively to local inference. Never spills to cloud. |
 | `health` | `local_only` | Blocked | Routes exclusively to local inference. Keeps PHI and clinical records on this machine. |
 | `identity` | `local_only` | Blocked | Routes exclusively to local inference. Keeps SSNs, passports, EINs, and DOBs off the wire. |
 | `personal` | `local_only` | Blocked | Routes exclusively to local inference by default. |
-| `accounting-cloud` / `personal-cloud` | `cloud_gated` | Allowed after checks | Opt-in cloud profiles enforcing the same hard-block categories as `coding` while pseudonymizing configured entities, contact PII, and sensitive paths. |
+| `accounting-cloud` / `personal-cloud` | `cloud_gated` | Allowed after checks | Opt-in cloud profiles enforcing the same hard-block and reversible-redaction categories as `coding`. |
 
-Airlock also supports a `block_only` workflow mode in `policy.json` that disables redaction and rejects any request matching either `block_categories` or `redact_categories` with HTTP `403`. On every `cloud_gated` request, hard-block content rules run before an upstream socket opens, so a coding prompt containing a live Stripe key, a Postgres password, a Luhn-valid card, a US SSN, or a patient MRN returns `403`.
+Airlock also supports a `block_only` workflow mode in `policy.json` that disables redaction and rejects any request matching either `block_categories` or `redact_categories` with HTTP `403`. On every `cloud_gated` request, hard-block content rules run before an upstream socket opens, so a coding prompt containing a live Stripe key, a US SSN, or a patient MRN returns `403`, while false-positive-prone patterns (`secret_heuristic`, `secret_assignment`, `finance_card`, `finance_account`) are reversibly redacted so session IDs, `.env` reads, table digit runs, or sandbox banking outputs do not brick multi-turn agent sessions.
 
 ## Why a local gate instead of Tinfoil or RedPill
 
@@ -32,7 +32,7 @@ TEE hosts can only serve open-weight models loaded into their enclaves (Llama, D
 
 ### Credential leaks
 
-A TEE does not stop an agent from sending an `.env` dump, a database URI, or an API key in an outbound prompt. Airlock returns HTTP `403` on outbound credentials instead of forwarding or tokenizing them. (Local harnesses can still read local files into their own transcripts before calling Airlock; Airlock enforces the HTTP egress boundary.)
+A TEE does not stop an agent from sending an `.env` dump, a database URI, or an API key in an outbound prompt. Airlock returns HTTP `403` on format-specific outbound credentials (provider keys, PEMs, JWTs) and reversibly redacts generic `KEY=value` credential assignments so raw values never leave the host. (Local harnesses can still read local files into their own transcripts before calling Airlock; Airlock enforces the HTTP egress boundary.)
 
 ### Network egress and local hardware
 
@@ -59,7 +59,7 @@ flowchart TD
         R{"Mode or /local/?"}
         JL["Local check\nReject /v1/messages, /v1beta, /v1/responses;\nblock live secrets if enabled"]
         JC["Strict JSON AST + detectors\nNo duplicate keys, 64-bit numbers,\nkeys/numbers/kv context, multimodal check"]
-        V["RAM session vault\nEntities, contacts, paths only\n(cloud_gated only; never secrets)"]
+        V["RAM session vault\nEntities, contacts, paths, heuristic/env\nsecrets, cards & accounts (never format-specific secrets)"]
         RE["Response rehydration\nSSE event-block sliding window\nor JSON AST restore"]
         L["Metadata audit log\naudit.jsonl (0600)"]
     end
@@ -101,7 +101,7 @@ flowchart TD
     L3{"Local oMLX reachable on\npinned loopback IP:port?"}
     C1{"Strict JSON + headers + query + path\nfree of blocked categories & media?"}
     C2{"Mode == cloud_gated?"}
-    RED["Redact configured entities, contacts, paths\n(skip signed Anthropic thinking blocks)"]
+    RED["Redact entities, contacts, paths, heuristic/env\nsecrets, cards & accounts (skip signed thinking)"]
     GO_LOC["Strip cloud auth headers;\nrewrite model when diverting\nfrom cloud provider or override set"]
     GO_CLD["Forward canonical JSON to cloud\n(CheckRedirect disabled)\nRehydrate SSE or JSON responses"]
     ERR403["HTTP 403 Blocked"]
@@ -125,9 +125,11 @@ flowchart TD
 
 ## Design choices
 
-### Hard-block credentials
+### Hard-block format-specific credentials, redact noisy patterns
 
-Airlock never vaults or tokenizes credentials. Rehydrating a secret placeholder turns indirect prompt injection into live exfiltration if an agent echoes it into a shell tool. Keep credentials in environment variables or a secret manager and pass variable names like `$STRIPE_KEY` to agents.
+Airlock never vaults or tokenizes format-specific credentials (`secret`: provider keys like `sk_live_`, `ghp_`, AWS, PEMs, JWTs)—those always hard-block (`403`). Rehydrating a live provider secret turns indirect prompt injection into exfiltration if an agent echoes it into a shell tool. Keep credentials in environment variables or a secret manager and pass variable names like `$STRIPE_KEY` to agents.
+
+To prevent false positives from breaking multi-turn agent sessions, `cloud_gated` workflows reversibly redact generic `KEY=value` assignments (`secret_assignment`), high-entropy heuristics (`secret_heuristic`), Luhn-matching payment cards (`finance_card`), and bank/tax account patterns (`finance_account`) instead of hard-blocking—so `.env` reads, session IDs, table digit runs, or sandbox banking outputs stay masked on the wire without killing the conversation.
 
 ### Offline table sanitization instead of HTTP currency scaling
 
@@ -135,7 +137,7 @@ Multiplying `$`-prefixed numbers by a session scalar inside an HTTP proxy leaks 
 
 ### Strict JSON AST inspection
 
-`InspectAndSanitize` rejects duplicate JSON keys at the top level and preserves 64-bit integers with `json.Number`. It scans object keys, numeric values, and `key=value` pairs for hard-block categories (catching `{"aws_secret_access_key": "..."}`, `{"mrn": "99482104"}`, and `{"resourceType": "Patient"}`), and parses stringified JSON inside OpenAI `tool_calls[].function.arguments`. Shadow scans (Unicode `Cf` stripping, lossy `%XX` decoding, and base64 decoding up to the first and last 64 KiB of large blobs) trigger hard-block rules; obfuscated `pii_contact`, `entity`, or `path` strings are not redacted via shadow offsets.
+`InspectAndSanitize` rejects duplicate JSON keys at the top level and preserves 64-bit integers with `json.Number`. It scans object keys, numeric values, and `key=value` pairs for hard-block categories (catching `{"aws_secret_access_key": "..."}`, `{"mrn": "99482104"}`, and `{"resourceType": "Patient"}`), and parses stringified JSON inside OpenAI `tool_calls[].function.arguments`. Shadow scans (Unicode `Cf` stripping, lossy `%XX` decoding, and base64 decoding up to the first and last 64 KiB of large blobs) trigger hard-block rules; obfuscated redact-category strings (`pii_contact`, `entity`, `path`, `secret_heuristic`, `secret_assignment`, `finance_card`, `finance_account`) are not redacted via shadow offsets.
 
 ### Read-only Anthropic thinking blocks
 

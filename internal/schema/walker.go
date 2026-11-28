@@ -73,7 +73,7 @@ func InspectAndSanitize(rawJSON []byte, eng *detector.Engine, opts Options) ([]b
 // JSON-encoded tool `arguments` strings) of a JSON response, preserving signed thinking blocks
 // and 64-bit integer precision.
 func RehydrateJSON(rawJSON []byte, sess *vault.Session) ([]byte, error) {
-	if sess == nil || !sess.HasTokens() || !strings.Contains(string(rawJSON), vault.TokenPrefix) {
+	if sess == nil || !sess.HasTokens() {
 		return rawJSON, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(rawJSON))
@@ -94,7 +94,7 @@ func rehydrateNode(node any, parentKey string, insideThinking bool, insideUserDa
 		}
 		// If this is a JSON-encoded string (e.g. OpenAI tool_calls[].function.arguments),
 		// parse inner JSON, rehydrate its strings, and re-marshal so quotes/newlines never corrupt inner JSON!
-		if parentKey == "arguments" && strings.Contains(v, vault.TokenPrefix) {
+		if parentKey == "arguments" {
 			if inner, err := RehydrateJSON([]byte(v), sess); err == nil {
 				return string(inner)
 			}
@@ -145,11 +145,40 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 		return processString(v, parentKey, readOnly, eng, opts, res)
 
 	case json.Number:
-		// Scan JSON numbers (including key=value context like {"ssn": 412345678, "card": 4532...}) for BlockSet findings!
+		// Scan JSON numbers (including key=value context like {"ssn": 412345678, "card": 4532...})
+		// for both BlockSet and RedactSet findings.
 		numStr := v.String()
 		scanReadOnlyForBlocks(numStr, eng, opts, res)
 		if parentKey != "" {
 			scanReadOnlyForBlocks(parentKey+"="+numStr, eng, opts, res)
+		}
+		if len(res.BlockFindings) > 0 {
+			return v
+		}
+		// Check RedactSet on number or parentKey=number.
+		var redactCat, redactRule string
+		for _, f := range eng.Scan(numStr) {
+			if opts.RedactSet[f.Category] {
+				redactCat, redactRule = f.Category, f.RuleID
+				break
+			}
+		}
+		if redactCat == "" && parentKey != "" && !immutableProtocolKeys[parentKey] {
+			for _, f := range eng.Scan(parentKey + "=" + numStr) {
+				if opts.RedactSet[f.Category] {
+					redactCat, redactRule = f.Category, f.RuleID
+					break
+				}
+			}
+		}
+		if redactCat != "" {
+			if !readOnly && opts.Session != nil {
+				res.RedactedCount++
+				res.RedactedRules[redactRule]++
+				res.Mutated = true
+				return opts.Session.GetOrCreate(redactCat, numStr)
+			}
+			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: redactRule, Category: redactCat, Value: numStr})
 		}
 		return v
 
@@ -184,8 +213,8 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 		for _, k := range keys {
 			val := v[k]
 
-			// Always scan object keys themselves for hard-block leaks (e.g. {"412-34-5678": true}).
-			scanReadOnlyForBlocks(k, eng, opts, res)
+			// Always scan object keys themselves for sensitive leaks (e.g. {"412-34-5678": true}).
+			scanReadOnlyForSensitive(k, eng, opts, res)
 
 			childReadOnly := nodeReadOnly
 			childUserData := insideUserData
@@ -233,71 +262,86 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 	// 1. CRITICAL SECURITY INVARIANT: Scan the ORIGINAL unmutated string FIRST for BlockSet findings
 	//    (before ReplaceKnown can alter any secret substring!).
 	origFindings := eng.Scan(s)
+	var origRedact []detector.Finding
 	for _, f := range origFindings {
 		if opts.BlockSet[f.Category] {
 			res.BlockFindings = append(res.BlockFindings, f)
+			continue
+		}
+		if f.FromShadow && opts.RedactSet[f.Category] {
+			// Obfuscated shadow encodings (Unicode Cf, %XX, base64) must fail closed.
+			res.BlockFindings = append(res.BlockFindings, f)
+			continue
+		}
+		if !f.FromShadow && opts.RedactSet[f.Category] {
+			origRedact = append(origRedact, f)
 		}
 	}
-	// 2. Also run contextual shadow scan on `parentKey=s` so structured JSON objects like
-	//    {"aws_secret_access_key": "...", "mrn": "99482104", "resourceType": "Patient"} are caught!
+	// 2. Also run contextual scan on `parentKey=s` so structured JSON objects like
+	//    {"aws_secret_access_key": "...", "db_password": "...", "mrn": "99482104", "resourceType": "Patient"} are caught!
+	var ctxRedactCat, ctxRedactRule string
 	if parentKey != "" && !immutableProtocolKeys[parentKey] {
-		scanReadOnlyForBlocks(parentKey+"="+s, eng, opts, res)
+		for _, f := range eng.Scan(parentKey + "=" + s) {
+			if opts.BlockSet[f.Category] || (f.FromShadow && opts.RedactSet[f.Category]) {
+				res.BlockFindings = append(res.BlockFindings, f)
+			} else if opts.RedactSet[f.Category] && ctxRedactCat == "" {
+				ctxRedactCat, ctxRedactRule = f.Category, f.RuleID
+			}
+		}
 	}
 	if len(res.BlockFindings) > 0 {
 		return s
 	}
 
-	// If field is read-only or no redaction configured, stop after hard-block checks.
+	// If field is read-only or no redaction configured, block any contextual RedactSet hit.
 	if readOnly || opts.Session == nil || len(opts.RedactSet) == 0 {
+		if ctxRedactCat != "" {
+			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: ctxRedactRule, Category: ctxRedactCat, Value: s})
+		}
 		return s
 	}
 
-	// 3. Apply previously vaulted redactions via single-pass Replacer for multi-turn consistency.
+	// If the entire JSON string value was matched via parentKey=s context (e.g. {"mrn":"99482104"}),
+	// redact the entire value directly when no inner span already covers it.
+	if ctxRedactCat != "" && len(origRedact) == 0 {
+		res.RedactedCount++
+		res.RedactedRules[ctxRedactRule]++
+		res.Mutated = true
+		return opts.Session.GetOrCreate(ctxRedactCat, s)
+	}
+
+	// 3. Redact spans found on the original unmutated string BEFORE ReplaceKnown so
+	//    vaulted entity tokens (e.g. AIRLOCK_ENT_01) never mask surrounding assignments.
 	working := s
+	if len(origRedact) > 0 {
+		merged := detector.MergeNonOverlappingSpans(origRedact, working)
+		if len(merged) > 0 {
+			var b strings.Builder
+			b.Grow(len(working) + len(merged)*16)
+			cursor := 0
+			for _, f := range merged {
+				if f.Start < cursor || f.End > len(working) {
+					continue
+				}
+				b.WriteString(working[cursor:f.Start])
+				tok := opts.Session.GetOrCreate(f.Category, f.Value)
+				b.WriteString(tok)
+				cursor = f.End
+				res.RedactedCount++
+				res.RedactedRules[f.RuleID]++
+				res.Mutated = true
+			}
+			b.WriteString(working[cursor:])
+			working = b.String()
+		}
+	}
+
+	// 4. Apply previously vaulted redactions via single-pass Replacer for multi-turn consistency.
 	if replaced := opts.Session.ReplaceKnown(working); replaced != working {
 		working = replaced
 		res.Mutated = true
 	}
-
-	// 4. Scan working string for any newly appearing redactable spans.
-	findings := eng.Scan(working)
-	var toRedact []detector.Finding
-	for _, f := range findings {
-		if opts.BlockSet[f.Category] {
-			res.BlockFindings = append(res.BlockFindings, f)
-			continue
-		}
-		if !f.FromShadow && opts.RedactSet[f.Category] {
-			toRedact = append(toRedact, f)
-		}
-	}
-	if len(res.BlockFindings) > 0 || len(toRedact) == 0 {
-		return working
-	}
-
-	// Merge overlapping spans via true interval union so no head/tail leaks unredacted.
-	merged := detector.MergeNonOverlappingSpans(toRedact, working)
-	if len(merged) == 0 {
-		return working
-	}
-
-	var b strings.Builder
-	b.Grow(len(working) + len(merged)*16)
-	cursor := 0
-	for _, f := range merged {
-		if f.Start < cursor || f.End > len(working) {
-			continue
-		}
-		b.WriteString(working[cursor:f.Start])
-		tok := opts.Session.GetOrCreate(f.Category, f.Value)
-		b.WriteString(tok)
-		cursor = f.End
-		res.RedactedCount++
-		res.RedactedRules[f.RuleID]++
-		res.Mutated = true
-	}
-	b.WriteString(working[cursor:])
-	return b.String()
+	return working
 }
 
 func scanReadOnlyForBlocks(s string, eng *detector.Engine, opts Options, res *WalkResult) {
@@ -306,6 +350,17 @@ func scanReadOnlyForBlocks(s string, eng *detector.Engine, opts Options, res *Wa
 	}
 	for _, f := range eng.Scan(s) {
 		if opts.BlockSet[f.Category] {
+			res.BlockFindings = append(res.BlockFindings, f)
+		}
+	}
+}
+
+func scanReadOnlyForSensitive(s string, eng *detector.Engine, opts Options, res *WalkResult) {
+	if s == "" || (len(opts.BlockSet) == 0 && len(opts.RedactSet) == 0) {
+		return
+	}
+	for _, f := range eng.Scan(s) {
+		if opts.BlockSet[f.Category] || opts.RedactSet[f.Category] {
 			res.BlockFindings = append(res.BlockFindings, f)
 		}
 	}

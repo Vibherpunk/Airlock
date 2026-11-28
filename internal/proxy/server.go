@@ -369,7 +369,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Scan non-auth outbound headers that will be copied to cloud.
-	if hdrHits := s.scanOutboundHeaders(eng, r.Header, blockSet); len(hdrHits) > 0 {
+	if hdrHits := s.scanOutboundHeaders(eng, r.Header, blockSet, redactSet); len(hdrHits) > 0 {
 		rc, cc := tallyFindings(hdrHits)
 		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, rc, cc, nil, "sensitive data in outbound headers", start)
 		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_header_blocked", "Blocked: sensitive data detected in outbound HTTP header")
@@ -394,8 +394,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(rawBody) > 0 {
 		reqEng := eng
 		if p.EnableLocalNER && wf.Mode == config.ModeCloudGated {
-			ner := detector.NewLocalNER(p.Local.BaseURL, p.Local.DefaultModel)
-			if nerHits := ner.Extract(r.Context(), string(rawBody)); len(nerHits) > 0 {
+			nerCtx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
+			ner := detector.NewLocalNER(p.Local.BaseURL, p.Local.DefaultModel, s.localAPIKey, s.localClient)
+			nerHits := ner.Extract(nerCtx, string(rawBody))
+			cancel()
+			if len(nerHits) > 0 {
 				merged := make([]config.CustomEntity, 0, len(p.CustomEntities)+len(nerHits))
 				merged = append(merged, p.CustomEntities...)
 				for _, nh := range nerHits {
@@ -885,7 +888,7 @@ func (s *Server) scanQueryStrict(eng *detector.Engine, rawQuery, provider string
 	return hits, nil
 }
 
-func (s *Server) scanOutboundHeaders(eng *detector.Engine, h http.Header, blockSet map[string]bool) []detector.Finding {
+func (s *Server) scanOutboundHeaders(eng *detector.Engine, h http.Header, blockSet, redactSet map[string]bool) []detector.Finding {
 	var hits []detector.Finding
 	for k, vals := range h {
 		lk := strings.ToLower(k)
@@ -898,7 +901,7 @@ func (s *Server) scanOutboundHeaders(eng *detector.Engine, h http.Header, blockS
 		}
 		for _, v := range vals {
 			for _, f := range eng.Scan(k + ": " + v) {
-				if blockSet[f.Category] {
+				if blockSet[f.Category] || redactSet[f.Category] {
 					hits = append(hits, f)
 				}
 			}
@@ -957,11 +960,26 @@ func deriveConversationFingerprint(rawBody []byte) string {
 	if k, ok := m["previous_response_id"].(string); ok && k != "" {
 		return "pri:" + k
 	}
-	// Hash first user/system message (stable prefix across multi-turn conversation).
+	// Hash first user message (skipping static system/developer prompts so independent
+	// conversations don't collide on one shared session ID).
 	if msgs, ok := m["messages"].([]any); ok && len(msgs) > 0 {
-		b, _ := json.Marshal(msgs[0])
+		target := msgs[0]
+		for _, rawMsg := range msgs {
+			if mm, ok := rawMsg.(map[string]any); ok {
+				if role, _ := mm["role"].(string); role != "system" && role != "developer" {
+					target = rawMsg
+					break
+				}
+			}
+		}
+		b, _ := json.Marshal(target)
 		h := sha256.Sum256(b)
 		return "m0:" + hex.EncodeToString(h[:8])
+	}
+	if inp, ok := m["input"]; ok && inp != nil {
+		b, _ := json.Marshal(inp)
+		h := sha256.Sum256(b)
+		return "in:" + hex.EncodeToString(h[:8])
 	}
 	if contents, ok := m["contents"].([]any); ok && len(contents) > 0 {
 		b, _ := json.Marshal(contents[0])

@@ -64,7 +64,7 @@ func TestTypedCategoryTagsAndFormatPreservingTokens(t *testing.T) {
 	}
 
 	emailTok := s.GetOrCreate("pii_contact", "jane@acme.io")
-	if !strings.HasSuffix(emailTok, "@airlock.invalid") {
+	if !strings.HasSuffix(emailTok, "@example.com") {
 		t.Fatalf("expected format-preserving email token, got %s", emailTok)
 	}
 	phoneTok := s.GetOrCreate("pii_contact", "+1-555-234-5678")
@@ -138,5 +138,14 @@ func TestEncryptedPersistenceRoundTrip(t *testing.T) {
 	}
 	if got := s2.Rehydrate("Report for " + tok); got != "Report for Secretive Holdings LLC" {
 		t.Fatalf("rehydrate after restart failed: %q", got)
+	}
+	if got := st2.ResolveAll("", "Report for "+tok); got != "Report for Secretive Holdings LLC" {
+		t.Fatalf("ResolveAll across sessions failed: %q", got)
+	}
+	if !st2.PurgeSession("persist-1") {
+		t.Fatalf("expected PurgeSession to return true")
+	}
+	if st2.ActiveSessions() != 0 {
+		t.Fatalf("expected 0 active sessions after purge")
 	}
 }

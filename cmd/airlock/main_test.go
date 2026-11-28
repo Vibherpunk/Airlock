@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -64,5 +66,59 @@ func TestBuildHarnessEnvRejectsUnknownHarnessAndSeparatesAmuseMuse(t *testing.T)
 	}
 	if strings.Contains(strings.Join(museEnv, "\n"), "META_API_BASE_URL") {
 		t.Fatalf("muse env should not emit non-existent META_API_BASE_URL: %v", museEnv)
+	}
+}
+
+func TestCmdVaultStageResolvePurge(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "policy.json")
+	vPath := filepath.Join(dir, "vault.enc")
+	kPath := filepath.Join(dir, "vault.key")
+	rawCfg := `{
+  "listen_addr": "127.0.0.1:8440",
+  "audit_log_path": "` + filepath.Join(dir, "audit.jsonl") + `",
+  "max_body_bytes": 1048576,
+  "max_concurrent_requests": 8,
+  "session_ttl_seconds": 3600,
+  "format_preserving_tokens": true,
+  "vault_persist_path": "` + vPath + `",
+  "vault_key_path": "` + kPath + `",
+  "default_workflow": "coding",
+  "local": {"base_url": "http://127.0.0.1:8000", "default_model": "local"},
+  "upstreams": {"local": "http://127.0.0.1:8000"},
+  "workflows": {"coding": {"mode": "cloud_gated", "block_categories": ["secret"], "redact_categories": ["pii_contact"]}}
+}`
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuse staging 'secret' category.
+	if err := cmdVault([]string{"stage", "--config", cfgPath, "--category", "secret", "--value", "sk_live_123"}); err == nil {
+		t.Fatalf("expected error staging secret category")
+	}
+
+	// Stage, resolve, and purge an email handle.
+	if err := cmdVault([]string{"stage", "--config", cfgPath, "--session", "s1", "--category", "pii_contact", "--value", "adam@acme.io"}); err != nil {
+		t.Fatalf("stage failed: %v", err)
+	}
+	st, err := openPersistentVault(cfgPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := st.ResolveAll("s1", "Send to contact_01@example.com")
+	st.Close()
+	if got != "Send to adam@acme.io" {
+		t.Fatalf("expected resolved email, got %q", got)
+	}
+	if err := cmdVault([]string{"purge", "--config", cfgPath, "--session", "s1"}); err != nil {
+		t.Fatalf("purge failed: %v", err)
+	}
+	st2, err := openPersistentVault(cfgPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if st2.ActiveSessions() != 0 {
+		t.Fatalf("expected 0 active sessions after purge")
 	}
 }

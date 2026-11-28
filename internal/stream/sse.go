@@ -200,9 +200,11 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 			b.WriteByte('\n')
 		}
 		if dataPayload != "" {
-			b.WriteString("data: ")
-			b.WriteString(dataPayload)
-			b.WriteByte('\n')
+			for _, dl := range strings.Split(dataPayload, "\n") {
+				b.WriteString("data: ")
+				b.WriteString(dl)
+				b.WriteByte('\n')
+			}
 		}
 		b.WriteByte('\n')
 		if _, err := io.WriteString(dst, b.String()); err != nil {
@@ -643,33 +645,40 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 				}
 			}
 		case "response.output_text.done":
-			if txt, ok := obj["text"].(string); ok && strings.Contains(txt, vault.TokenPrefix) {
-				obj["text"] = st.sess.Rehydrate(txt)
-				mutated = true
+			if txt, ok := obj["text"].(string); ok && st.sess != nil && st.sess.HasTokens() {
+				if rehyd := st.sess.Rehydrate(txt); rehyd != txt {
+					obj["text"] = rehyd
+					mutated = true
+				}
 			}
 		case "response.function_call_arguments.done":
-			if args, ok := obj["arguments"].(string); ok && strings.Contains(args, vault.TokenPrefix) {
+			if args, ok := obj["arguments"].(string); ok && st.sess != nil && st.sess.HasTokens() {
 				if rehyd, err := schema.RehydrateJSON([]byte(args), st.sess); err == nil {
-					obj["arguments"] = string(rehyd)
-				} else {
-					obj["arguments"] = st.sess.RehydrateJSONFragment(args)
+					if string(rehyd) != args {
+						obj["arguments"] = string(rehyd)
+						mutated = true
+					}
+				} else if rehyd := st.sess.RehydrateJSONFragment(args); rehyd != args {
+					obj["arguments"] = rehyd
+					mutated = true
 				}
-				mutated = true
 			}
 		case "response.content_part.done", "response.output_item.done", "response.completed", "response.incomplete":
-			if raw, err := marshalCompact(obj); err == nil && bytes.Contains(raw, []byte(vault.TokenPrefix)) {
-				if rehyd, err := schema.RehydrateJSON(raw, st.sess); err == nil {
-					dec := json.NewDecoder(bytes.NewReader(rehyd))
-					dec.UseNumber()
-					var updated map[string]any
-					if err := dec.Decode(&updated); err == nil {
-						for k := range obj {
-							delete(obj, k)
+			if st.sess != nil && st.sess.HasTokens() {
+				if raw, err := marshalCompact(obj); err == nil {
+					if rehyd, err := schema.RehydrateJSON(raw, st.sess); err == nil && !bytes.Equal(rehyd, raw) {
+						dec := json.NewDecoder(bytes.NewReader(rehyd))
+						dec.UseNumber()
+						var updated map[string]any
+						if err := dec.Decode(&updated); err == nil {
+							for k := range obj {
+								delete(obj, k)
+							}
+							for k, v := range updated {
+								obj[k] = v
+							}
+							mutated = true
 						}
-						for k, v := range updated {
-							obj[k] = v
-						}
-						mutated = true
 					}
 				}
 			}
@@ -703,11 +712,13 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 						mutated = true
 					}
 				}
-				if fc, ok := pm["functionCall"].(map[string]any); ok {
-					if raw, err := marshalCompact(fc); err == nil && bytes.Contains(raw, []byte(vault.TokenPrefix)) {
-						if rehyd, err := schema.RehydrateJSON(raw, st.sess); err == nil {
+				if fc, ok := pm["functionCall"].(map[string]any); ok && st.sess != nil && st.sess.HasTokens() {
+					if raw, err := marshalCompact(fc); err == nil {
+						if rehyd, err := schema.RehydrateJSON(raw, st.sess); err == nil && !bytes.Equal(rehyd, raw) {
+							dec := json.NewDecoder(bytes.NewReader(rehyd))
+							dec.UseNumber()
 							var updated map[string]any
-							if err := json.Unmarshal(rehyd, &updated); err == nil {
+							if err := dec.Decode(&updated); err == nil {
 								pm["functionCall"] = updated
 								mutated = true
 							}

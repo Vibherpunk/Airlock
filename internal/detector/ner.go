@@ -16,20 +16,25 @@ import (
 type LocalNER struct {
 	BaseURL string
 	Model   string
+	APIKey  string
 	Client  *http.Client
 }
 
 // NewLocalNER constructs a LocalNER client with a bounded timeout and no redirect following.
-func NewLocalNER(baseURL, model string) *LocalNER {
-	return &LocalNER{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		Model:   model,
-		Client: &http.Client{
+func NewLocalNER(baseURL, model, apiKey string, client *http.Client) *LocalNER {
+	if client == nil {
+		client = &http.Client{
 			Timeout: 2500 * time.Millisecond,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-		},
+		}
+	}
+	return &LocalNER{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		Model:   model,
+		APIKey:  apiKey,
+		Client:  client,
 	}
 }
 
@@ -46,7 +51,12 @@ func (n *LocalNER) Extract(ctx context.Context, text string) []NEREntity {
 		return nil
 	}
 	if len(text) > 12000 {
-		text = text[:12000]
+		// Truncate on a valid UTF-8 boundary.
+		cut := 12000
+		for cut > 0 && (text[cut]&0xC0) == 0x80 {
+			cut--
+		}
+		text = text[:cut]
 	}
 
 	sys := `Extract only verbatim unstructured PII entities from the user text: person names ("person"), company/organization names ("org"), and physical street addresses ("address"). Return strict JSON: {"entities":[{"value":"exact substring","category":"person|org|address"}]}. Omit generic nouns, code identifiers, and placeholders.`
@@ -68,6 +78,9 @@ func (n *LocalNER) Extract(ctx context.Context, text string) []NEREntity {
 		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if n.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+n.APIKey)
+	}
 
 	resp, err := n.Client.Do(req)
 	if err != nil {

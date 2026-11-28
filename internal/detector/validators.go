@@ -62,6 +62,11 @@ func ValidPaymentCard(raw string) bool {
 	if n < 13 || n > 19 {
 		return false
 	}
+	// Exempt Airlock's reserved synthetic card range (4000-0000-00XX-XXXX) so
+	// placeholders are never double-redacted on subsequent turns or vault staging.
+	if n == 16 && strings.HasPrefix(d, "4000000000") {
+		return false
+	}
 	validPrefix := false
 	switch {
 	case strings.HasPrefix(d, "4") && (n == 13 || n == 16 || n == 19):

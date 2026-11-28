@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -19,6 +22,7 @@ import (
 	"github.com/Vibherpunk/airlock/internal/detector"
 	"github.com/Vibherpunk/airlock/internal/proxy"
 	"github.com/Vibherpunk/airlock/internal/table"
+	"github.com/Vibherpunk/airlock/internal/vault"
 )
 
 const Version = "0.3.0"
@@ -43,6 +47,8 @@ func main() {
 		err = cmdScan(args)
 	case "sanitize-table":
 		err = cmdSanitizeTable(args)
+	case "vault":
+		err = cmdVault(args)
 	case "env":
 		err = cmdEnv(args)
 	case "wrap":
@@ -73,6 +79,7 @@ Usage:
   airlock init  [--config path] [--force]    Write default policy.json (0600)
   airlock scan  [--config path] [file|-]     Test the detector on stdin or a file (exit 2 on findings)
   airlock sanitize-table --in f.csv --out o.csv [--pseudo c1,c2] [--scale c3] [--normalize-100] [--drop c4] [--map m.json]
+  airlock vault <stage|resolve|purge> [...]  Stage, locally resolve, or purge encrypted vault handles
   airlock env   [--workflow coding] [--config path] <goose|hermes|amuse|muse>
   airlock wrap  [--workflow coding] [--config path] <goose|hermes|amuse|muse> -- <cmd...>
   airlock doctor [--config path]             Check gate health, local oMLX model, exposed bridges, and OS firewall posture
@@ -111,7 +118,26 @@ func cmdServe(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "airlock %s listening on http://%s (UI: http://%s/ui, local backend: %s, default workflow: %s)\n",
 		Version, p.ListenAddr, p.ListenAddr, p.Local.BaseURL, p.DefaultWorkflow)
-	return httpSrv.ListenAndServe()
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCtx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return nil
+	}
 }
 
 func cmdUI(args []string) error {
@@ -555,4 +581,119 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func openPersistentVault(cfgPath string, forceOpaque bool) (*vault.Store, error) {
+	p, err := config.Load(cfgPath, cfgPath != "")
+	if err != nil {
+		return nil, err
+	}
+	if p.VaultPersistPath == "" || p.VaultKeyPath == "" {
+		return nil, fmt.Errorf("vault persistence is disabled in policy (vault_persist_path / vault_key_path empty)")
+	}
+	st := vault.NewStore(p.SessionTTL())
+	st.SetFormatPreserving(p.FormatPreservingTokens && !forceOpaque)
+	if err := st.EnablePersistence(p.VaultPersistPath, p.VaultKeyPath); err != nil {
+		st.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+func cmdVault(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: airlock vault <stage|resolve|purge> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "stage":
+		fs := flag.NewFlagSet("vault stage", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to policy.json")
+		sessID := fs.String("session", "default", "session ID")
+		cat := fs.String("category", "entity", "vault category (e.g. pii_contact, entity, person, org, finance_account, identity)")
+		val := fs.String("value", "", "value to stage (reads stdin if omitted)")
+		opaque := fs.Bool("opaque", false, "mint opaque AIRLOCK_* handle instead of format-preserving token")
+		_ = fs.Parse(rest)
+
+		if strings.EqualFold(strings.TrimSpace(*cat), "secret") {
+			return fmt.Errorf("refusing to stage category 'secret': live credentials must stay in env vars / secret manager")
+		}
+		rawVal := *val
+		if rawVal == "" {
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
+			rawVal = strings.TrimRight(string(b), "\r\n")
+		}
+		if rawVal == "" {
+			return fmt.Errorf("value must not be empty")
+		}
+		st, err := openPersistentVault(*cfgPath, *opaque)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		tok := st.Get(*sessID).GetOrCreate(*cat, rawVal)
+		if err := st.Save(); err != nil {
+			return err
+		}
+		fmt.Println(tok)
+		return nil
+
+	case "resolve":
+		fs := flag.NewFlagSet("vault resolve", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to policy.json")
+		sessID := fs.String("session", "", "optional session ID (searches all active sessions if empty)")
+		_ = fs.Parse(rest)
+
+		var input string
+		if fs.NArg() > 0 {
+			input = strings.Join(fs.Args(), " ")
+		} else {
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
+			input = string(b)
+		}
+		st, err := openPersistentVault(*cfgPath, false)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		fmt.Print(st.ResolveAll(*sessID, input))
+		return nil
+
+	case "purge":
+		fs := flag.NewFlagSet("vault purge", flag.ExitOnError)
+		cfgPath := fs.String("config", "", "path to policy.json")
+		sessID := fs.String("session", "", "session ID to purge")
+		all := fs.Bool("all", false, "purge all sessions")
+		_ = fs.Parse(rest)
+
+		st, err := openPersistentVault(*cfgPath, false)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if *all {
+			n := st.PurgeAll()
+			fmt.Printf("purged %d session(s)\n", n)
+			return nil
+		}
+		if *sessID == "" {
+			return fmt.Errorf("specify --session <id> or --all")
+		}
+		if st.PurgeSession(*sessID) {
+			fmt.Printf("purged session %q\n", *sessID)
+		} else {
+			fmt.Printf("session %q not found\n", *sessID)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown vault subcommand %q (expected stage, resolve, or purge)", sub)
+	}
 }

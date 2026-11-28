@@ -164,10 +164,11 @@ func (s *Server) handleUIUpdate(w http.ResponseWriter, r *http.Request) {
 		wf.Mode = m
 		// Keep security invariants satisfied when switching to cloud_gated/block_only.
 		if m != config.ModeLocalOnly {
-			wf.BlockCategories = []string{"secret", "identity", "finance", "health"}
 			if m == config.ModeCloudGated {
-				wf.RedactCategories = []string{"pii_contact", "entity", "path"}
+				wf.BlockCategories = config.DefaultCloudBlockCategories()
+				wf.RedactCategories = config.DefaultCloudRedactCategories()
 			} else {
+				wf.BlockCategories = append(config.DefaultCloudBlockCategories(), config.DefaultCloudRedactCategories()...)
 				wf.RedactCategories = nil
 			}
 			wf.AllowMultimodal = false

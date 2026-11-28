@@ -16,8 +16,25 @@ import (
 	"github.com/Vibherpunk/airlock/internal/config"
 )
 
-func newTestServer(t *testing.T, cloudURL, localURL string, auditPath string) *Server {
+func newTestServerWithPolicy(t *testing.T, p *config.Policy) *Server {
 	t.Helper()
+	var auditor *audit.Logger
+	if p.AuditLogPath != "" {
+		var err error
+		auditor, err = audit.NewLogger(p.AuditLogPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, err := NewServer(p, auditor)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func testPolicy(cloudURL, localURL, auditPath string) *config.Policy {
 	p := config.DefaultPolicy()
 	p.AuditLogPath = auditPath
 	p.Local.BaseURL = localURL
@@ -30,20 +47,26 @@ func newTestServer(t *testing.T, cloudURL, localURL string, auditPath string) *S
 	p.CustomEntities = []config.CustomEntity{
 		{Value: "Acme Holdings LLC", Category: "entity", Action: "redact"},
 	}
-	var auditor *audit.Logger
-	if auditPath != "" {
-		var err error
-		auditor, err = audit.NewLogger(auditPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+	return p
+}
+
+func newTestServer(t *testing.T, cloudURL, localURL string, auditPath string) *Server {
+	t.Helper()
+	return newTestServerWithPolicy(t, testPolicy(cloudURL, localURL, auditPath))
+}
+
+func newLocalOnlyTestServer(t *testing.T, cloudURL, localURL string, auditPath string) *Server {
+	t.Helper()
+	p := testPolicy(cloudURL, localURL, auditPath)
+	for _, wfName := range []string{"health", "finance"} {
+		wf := p.Workflows[wfName]
+		wf.Mode = config.ModeLocalOnly
+		wf.BlockCategories = []string{"secret"}
+		wf.RedactCategories = nil
+		wf.AllowMultimodal = true
+		p.Workflows[wfName] = wf
 	}
-	srv, err := NewServer(p, auditor)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(srv.Close)
-	return srv
+	return newTestServerWithPolicy(t, p)
 }
 
 func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
@@ -65,8 +88,6 @@ func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
 		body string
 	}{
 		{"stripe_key", `{"model":"gpt-5","messages":[{"role":"user","content":"STRIPE_KEY=` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}]}`},
-		{"ssn", `{"model":"gpt-5","messages":[{"role":"user","content":"My SSN is 412-34-5678"}]}`},
-		{"phi_mrn", `{"model":"gpt-5","messages":[{"role":"user","content":"Patient MRN: 99482104 diagnosis ICD-10 E11.9"}]}`},
 		{"multimodal", `{"model":"gpt-5","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`},
 		{"duplicate_keys", `{"model":"gpt-5","messages":[{"role":"user","content":"` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}],"messages":[{"role":"user","content":"ok"}]}`},
 	}
@@ -84,36 +105,35 @@ func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
 		t.Fatalf("CRITICAL: cloud upstream was hit %d times on blocked requests!", cloudHits)
 	}
 
-	// Payment cards are REDACTED (not hard-blocked) on the coding workflow since
-	// 2026-11-23: the request forwards, but the raw number must never reach upstream.
-	cardReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Card 4532-0151-1283-0366"}]}`))
-	cardReq.Header.Set("Content-Type", "application/json")
-	cardRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(cardRec, cardReq)
-	if cardRec.Code != http.StatusOK {
-		t.Fatalf("card_luhn: expected 200 (redact + forward), got %d (body=%s)", cardRec.Code, cardRec.Body.String())
+	// SSN, PHI/MRN, payment cards, and credential assignments are reversibly REDACTED
+	// on cloud_gated workflows: the request forwards, but raw values never reach upstream.
+	redactedCases := []struct {
+		name      string
+		workflow  string
+		body      string
+		forbidden []string
+	}{
+		{"card_luhn", "coding", `{"model":"gpt-5","messages":[{"role":"user","content":"Card 4532-0151-1283-0366"}]}`, []string{"4532", "0366"}},
+		{"db_password", "coding", `{"model":"gpt-5","messages":[{"role":"user","content":"DB_PASSWORD=SuperSecretPassword123!"}]}`, []string{"SuperSecretPassword123!"}},
+		{"ssn_identity", "identity", `{"model":"gpt-5","messages":[{"role":"user","content":"My SSN is 412-34-5678"}]}`, []string{"412-34-5678"}},
+		{"phi_mrn_health", "health", `{"model":"gpt-5","messages":[{"role":"user","content":"Patient MRN: 99482104 diagnosis ICD-10 E11.9"}]}`, []string{"99482104", "E11.9"}},
 	}
-	if cloudHits != 1 {
-		t.Fatalf("card_luhn: expected exactly 1 upstream hit, got %d", cloudHits)
-	}
-	if strings.Contains(lastCloudBody, "4532") || strings.Contains(lastCloudBody, "0366") {
-		t.Fatalf("CRITICAL: raw card number reached upstream: %s", lastCloudBody)
-	}
-
-	// Credential assignments (DB_PASSWORD=...) are REDACTED, not hard-blocked,
-	// since 2026-11-23: forwards, but the raw value must never reach upstream.
-	dbReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"DB_PASSWORD=SuperSecretPassword123!"}]}`))
-	dbReq.Header.Set("Content-Type", "application/json")
-	dbRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(dbRec, dbReq)
-	if dbRec.Code != http.StatusOK {
-		t.Fatalf("db_password: expected 200 (redact + forward), got %d (body=%s)", dbRec.Code, dbRec.Body.String())
-	}
-	if cloudHits != 2 {
-		t.Fatalf("db_password: expected 2 upstream hits total, got %d", cloudHits)
-	}
-	if strings.Contains(lastCloudBody, "SuperSecretPassword123!") {
-		t.Fatalf("CRITICAL: raw password reached upstream: %s", lastCloudBody)
+	for i, tc := range redactedCases {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/"+tc.workflow+"/openai/v1/chat/completions", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200 (redact + forward), got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		if cloudHits != i+1 {
+			t.Fatalf("%s: expected %d upstream hits total, got %d", tc.name, i+1, cloudHits)
+		}
+		for _, raw := range tc.forbidden {
+			if strings.Contains(lastCloudBody, raw) {
+				t.Fatalf("CRITICAL: %s raw value %q reached upstream: %s", tc.name, raw, lastCloudBody)
+			}
+		}
 	}
 }
 
@@ -132,7 +152,7 @@ func TestAdversarialURLPathQueryHeaderAndRedirectAttacks(t *testing.T) {
 	defer evilLocal.Close()
 
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
-	srv := newTestServer(t, cloud.URL, evilLocal.URL, auditPath)
+	srv := newLocalOnlyTestServer(t, cloud.URL, evilLocal.URL, auditPath)
 
 	// 1. Secret in URL path segment MUST block AND NEVER leak into audit.jsonl!
 	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/models/sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7", nil)
@@ -168,7 +188,7 @@ func TestAdversarialURLPathQueryHeaderAndRedirectAttacks(t *testing.T) {
 
 	// 5. Secret in X-Title outbound header MUST block with 403!
 	req5 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
-	req5.Header.Set("X-Title", "Project SSN 412-34-5678")
+	req5.Header.Set("X-Title", "Project sk_live_"+"99a8b7c6d5e4f3a2b1c0d9e8f7")
 	rec5 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec5, req5)
 	if rec5.Code != http.StatusForbidden {
@@ -260,7 +280,7 @@ func TestLocalOnlyDivertsToLocalAndFailsClosedWhenDown(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"local-1","choices":[{"message":{"content":"ok"}}]}`))
 	}))
 
-	srv := newTestServer(t, cloud.URL, local.URL, "")
+	srv := newLocalOnlyTestServer(t, cloud.URL, local.URL, "")
 
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/health/openrouter/api/v1/chat/completions",
 		strings.NewReader(`{"model":"anthropic/claude-opus","messages":[{"role":"user","content":"Patient MRN: 99482104 A1C 6.8"}]}`))

@@ -129,6 +129,37 @@ func (p *Policy) Save(path string) error {
 	return os.Rename(tmpName, path)
 }
 
+// DefaultCloudBlockCategories returns the categories hard-blocked on cloud_gated workflows.
+func DefaultCloudBlockCategories() []string {
+	return []string{"secret"}
+}
+
+// DefaultCloudRedactCategories returns the categories reversibly redacted on cloud_gated workflows.
+func DefaultCloudRedactCategories() []string {
+	return []string{
+		"pii_contact",
+		"entity",
+		"path",
+		"identity",
+		"health",
+		"finance",
+		"finance_card",
+		"finance_account",
+		"secret_heuristic",
+		"secret_assignment",
+	}
+}
+
+func defaultCloudGatedWorkflow() WorkflowPolicy {
+	return WorkflowPolicy{
+		Mode:                ModeCloudGated,
+		BlockCategories:     DefaultCloudBlockCategories(),
+		RedactCategories:    DefaultCloudRedactCategories(),
+		AllowMultimodal:     false,
+		BlockSecretsOnLocal: true,
+	}
+}
+
 // DefaultPolicy returns a hardened fail-closed default policy tailored for
 // Amuse/Muse, Goose, and Hermes across coding, accounting, personal, health, identity, and finance.
 // Note: Local cloud-capable CLI bridges (such as :8011 antigravity_bridge running with filesystem tools)
@@ -162,62 +193,14 @@ func DefaultPolicy() *Policy {
 			"local":      "http://127.0.0.1:8000",
 		},
 		Workflows: map[string]WorkflowPolicy{
-			"coding": {
-				Mode:                ModeCloudGated,
-				BlockCategories:     []string{"secret", "identity", "finance", "health"},
-				RedactCategories:    []string{"pii_contact", "entity", "path", "secret_heuristic", "finance_card", "secret_assignment", "finance_account"},
-				AllowMultimodal:     false,
-				BlockSecretsOnLocal: true,
-			},
-			"accounting": {
-				Mode:                ModeLocalOnly,
-				BlockCategories:     []string{"secret"},
-				RedactCategories:    nil,
-				AllowMultimodal:     true,
-				BlockSecretsOnLocal: true,
-			},
-			"accounting-cloud": {
-				Mode:                ModeCloudGated,
-				BlockCategories:     []string{"secret", "identity", "finance", "health"},
-				RedactCategories:    []string{"pii_contact", "entity", "path", "secret_heuristic", "finance_card", "secret_assignment", "finance_account"},
-				AllowMultimodal:     false,
-				BlockSecretsOnLocal: true,
-			},
-			"finance": {
-				Mode:                ModeLocalOnly,
-				BlockCategories:     []string{"secret"},
-				RedactCategories:    nil,
-				AllowMultimodal:     true,
-				BlockSecretsOnLocal: true,
-			},
-			"health": {
-				Mode:                ModeLocalOnly,
-				BlockCategories:     []string{"secret"},
-				RedactCategories:    nil,
-				AllowMultimodal:     true,
-				BlockSecretsOnLocal: true,
-			},
-			"identity": {
-				Mode:                ModeLocalOnly,
-				BlockCategories:     []string{"secret"},
-				RedactCategories:    nil,
-				AllowMultimodal:     true,
-				BlockSecretsOnLocal: true,
-			},
-			"personal": {
-				Mode:                ModeLocalOnly,
-				BlockCategories:     []string{"secret"},
-				RedactCategories:    nil,
-				AllowMultimodal:     true,
-				BlockSecretsOnLocal: true,
-			},
-			"personal-cloud": {
-				Mode:                ModeCloudGated,
-				BlockCategories:     []string{"secret", "identity", "finance", "health"},
-				RedactCategories:    []string{"pii_contact", "entity", "path", "secret_heuristic", "finance_card", "secret_assignment", "finance_account"},
-				AllowMultimodal:     false,
-				BlockSecretsOnLocal: true,
-			},
+			"coding":           defaultCloudGatedWorkflow(),
+			"accounting":       defaultCloudGatedWorkflow(),
+			"accounting-cloud": defaultCloudGatedWorkflow(),
+			"finance":          defaultCloudGatedWorkflow(),
+			"health":           defaultCloudGatedWorkflow(),
+			"identity":         defaultCloudGatedWorkflow(),
+			"personal":         defaultCloudGatedWorkflow(),
+			"personal-cloud":   defaultCloudGatedWorkflow(),
 		},
 		CustomEntities: []CustomEntity{},
 		SensitivePaths: []string{

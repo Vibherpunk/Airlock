@@ -95,7 +95,7 @@ func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
 	}
 
 	for _, tc := range blockedPayloads {
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(tc.body))
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/accounting-cloud/openai/v1/chat/completions", strings.NewReader(tc.body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
@@ -206,13 +206,13 @@ func TestAdversarialURLPathQueryHeaderAndRedirectAttacks(t *testing.T) {
 		t.Fatalf("expected raw 307 (not followed), got %d", rec6.Code)
 	}
 
-	// 7. /v1/responses on local_only MUST cleanly return 403 (not 404 from oMLX)
-	req7 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/finance/openai/v1/responses",
-		strings.NewReader(`{"model":"gpt-5","input":"Balance sheet"}`))
+	// 7. /v1/messages on local_only MUST cleanly return 403 (not 404 from oMLX)
+	req7 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/finance/anthropic/v1/messages",
+		strings.NewReader(`{"model":"claude-opus","messages":[{"role":"user","content":"Balance sheet"}]}`))
 	rec7 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec7, req7)
 	if rec7.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on /v1/responses in local_only, got %d", rec7.Code)
+		t.Fatalf("expected 403 on /v1/messages in local_only, got %d", rec7.Code)
 	}
 
 	if cloudHits != 0 {
@@ -611,7 +611,7 @@ func TestDeterministicRoundTripSanitizationAndRehydration(t *testing.T) {
 	}{
 		{
 			name:     "identity_ssn_json",
-			workflow: "coding",
+			workflow: "personal-cloud",
 			prompt:   "Verify applicant SSN 412-34-5678 for Acme Holdings LLC",
 			secrets:  []string{"412-34-5678", "Acme Holdings LLC"},
 		},
@@ -714,5 +714,56 @@ func TestLocalNEREndToEndSanitizationAndRehydration(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "Sarah Jenkins") || !strings.Contains(rec.Body.String(), "742 Evergreen Terrace") {
 		t.Fatalf("expected soft PII restored in user response, got %q", rec.Body.String())
+	}
+}
+
+func TestAutoModeDiversionAndResponsesTranslation(t *testing.T) {
+	cloudHits := 0
+	var cloudSaw string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		b, _ := io.ReadAll(r.Body)
+		cloudSaw = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer cloud.Close()
+
+	localHits := 0
+	var localPath, localSaw string
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits++
+		localPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		localSaw = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"local-ok"}}]}`))
+	}))
+	defer local.Close()
+
+	srv := newTestServer(t, cloud.URL, local.URL, "")
+
+	// 1. Normal coding + email -> cloud_gated (sanitized, cloudHits=1, localHits=0).
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Email jane.real@acme.io about PR #12"}]}`)))
+	if rec1.Code != http.StatusOK || cloudHits != 1 || localHits != 0 || strings.Contains(cloudSaw, "jane.real@acme.io") {
+		t.Fatalf("auto cloud branch failed: code=%d cloud=%d local=%d body=%s", rec1.Code, cloudHits, localHits, cloudSaw)
+	}
+
+	// 2. SSN in /v1/responses on coding (auto) -> auto-diverts to local & translates to /v1/chat/completions!
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/amuse/w/coding/openai/v1/responses",
+		strings.NewReader(`{"model":"gpt-5","input":"Check SSN 412-34-5678"}`)))
+	if rec2.Code != http.StatusOK || cloudHits != 1 || localHits != 1 || localPath != "/v1/chat/completions" || !strings.Contains(localSaw, `"messages"`) {
+		t.Fatalf("auto local divert + /v1/responses translation failed: code=%d cloud=%d local=%d path=%s saw=%s", rec2.Code, cloudHits, localHits, localPath, localSaw)
+	}
+
+	// 3. Live Stripe key on coding (auto) -> still hard-blocks 403!
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"STRIPE_KEY=sk_live_`+"99a8b7c6d5e4f3a2b1c0d9e8f7"+`"}]}`)))
+	if rec3.Code != http.StatusForbidden || cloudHits != 1 || localHits != 1 {
+		t.Fatalf("auto secret block failed: code=%d cloud=%d local=%d", rec3.Code, cloudHits, localHits)
 	}
 }

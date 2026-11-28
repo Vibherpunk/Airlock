@@ -15,12 +15,13 @@ import (
 
 // WalkResult summarizes everything found while inspecting an outbound LLM JSON payload.
 type WalkResult struct {
-	BlockFindings   []detector.Finding
-	RedactedCount   int
-	RedactedRules   map[string]int
-	HasMultimodal   bool
-	MultimodalKinds []string
-	Mutated         bool
+	BlockFindings      []detector.Finding
+	RedactedCount      int
+	RedactedRules      map[string]int
+	RedactedCategories map[string]int
+	HasMultimodal      bool
+	MultimodalKinds    []string
+	Mutated            bool
 }
 
 // Options controls what categories hard-block vs. reversibly redact during AST traversal.
@@ -56,7 +57,8 @@ func InspectAndSanitize(rawJSON []byte, eng *detector.Engine, opts Options) ([]b
 		return nil, nil, fmt.Errorf("invalid JSON payload: %w", err)
 	}
 	res := &WalkResult{
-		RedactedRules: make(map[string]int),
+		RedactedRules:      make(map[string]int),
+		RedactedCategories: make(map[string]int),
 	}
 	mutatedRoot := walkNode(root, "", false, false, eng, opts, res)
 	if len(res.BlockFindings) > 0 {
@@ -175,6 +177,7 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 			if !readOnly && opts.Session != nil {
 				res.RedactedCount++
 				res.RedactedRules[redactRule]++
+				res.RedactedCategories[redactCat]++
 				res.Mutated = true
 				return opts.Session.GetOrCreate(redactCat, numStr)
 			}
@@ -306,6 +309,7 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 	if ctxRedactCat != "" && len(origRedact) == 0 {
 		res.RedactedCount++
 		res.RedactedRules[ctxRedactRule]++
+		res.RedactedCategories[ctxRedactCat]++
 		res.Mutated = true
 		return opts.Session.GetOrCreate(ctxRedactCat, s)
 	}
@@ -329,6 +333,7 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 				cursor = f.End
 				res.RedactedCount++
 				res.RedactedRules[f.RuleID]++
+				res.RedactedCategories[f.Category]++
 				res.Mutated = true
 			}
 			b.WriteString(working[cursor:])

@@ -336,9 +336,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 7. CLOUD_GATED / BLOCK_ONLY MODE: scan URL path, strict query string, and outbound headers first!
+	// 7. AUTO / CLOUD_GATED / BLOCK_ONLY MODE: scan URL path, strict query string, and outbound headers first!
 	blockSet := toSet(wf.BlockCategories)
 	redactSet := toSet(wf.RedactCategories)
+	divertSet := map[string]bool{}
+	if wf.Mode == config.ModeAuto {
+		if len(wf.LocalDivertCategories) > 0 {
+			divertSet = toSet(wf.LocalDivertCategories)
+		} else {
+			divertSet = toSet(config.DefaultAutoDivertCategories())
+		}
+	}
 	if wf.Mode == config.ModeBlockOnly {
 		for k := range redactSet {
 			blockSet[k] = true
@@ -385,7 +393,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sessID := s.sessionID(r, rt, rawBody)
 	var sess *vault.Session
-	if wf.Mode == config.ModeCloudGated && len(redactSet) > 0 {
+	if (wf.Mode == config.ModeCloudGated || wf.Mode == config.ModeAuto) && len(redactSet) > 0 {
 		sess = s.sessions.Get(sessID)
 	}
 
@@ -393,7 +401,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	var walkRes *schema.WalkResult
 	if len(rawBody) > 0 {
 		reqEng := eng
-		if p.EnableLocalNER && wf.Mode == config.ModeCloudGated {
+		if p.EnableLocalNER && (wf.Mode == config.ModeCloudGated || wf.Mode == config.ModeAuto) {
 			nerCtx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
 			ner := detector.NewLocalNER(p.Local.BaseURL, p.Local.DefaultModel, s.localAPIKey, s.localClient)
 			nerHits := ner.Extract(nerCtx, string(rawBody))
@@ -424,19 +432,46 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		walkRes = res
 
-		if res.HasMultimodal && !wf.AllowMultimodal {
-			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
-			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_multimodal_blocked",
-				fmt.Sprintf("Blocked by Airlock: multimodal attachments (%s) are not allowed on cloud workflow %q; use a local_only workflow (local oMLX supports vision)", strings.Join(res.MultimodalKinds, ", "), rt.workflow))
-			return
-		}
-
 		if len(res.BlockFindings) > 0 {
 			ruleCounts, catCounts := tallyFindings(res.BlockFindings)
 			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, ruleCounts, catCounts, nil, "sensitive content blocked", start)
 			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_egress_blocked",
 				fmt.Sprintf("Blocked by Airlock [%s/%s]: detected %s (%s). Keep credentials in env vars; route health/identity/finance/accounting workflows to local_only.",
 					rt.harness, rt.workflow, strings.Join(sortedKeys(catCounts), ", "), strings.Join(sortedKeys(ruleCounts), ", ")))
+			return
+		}
+
+		if wf.Mode == config.ModeAuto {
+			shouldDivert := res.HasMultimodal && !wf.AllowMultimodal
+			if !shouldDivert {
+				for cat := range res.RedactedCategories {
+					if divertSet[cat] {
+						shouldDivert = true
+						break
+					}
+				}
+			}
+			if !shouldDivert && p.EnableSystem1Router {
+				rCtx, rCancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+				router := detector.NewSystem1Router(p.Local.BaseURL, p.Local.DefaultModel, s.localAPIKey, s.localClient)
+				shouldDivert = router.ShouldRouteLocal(rCtx, string(rawBody))
+				rCancel()
+			}
+			if shouldDivert {
+				if p.IsProviderDisabled("local") {
+					s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "auto-divert target local is disabled", start)
+					writeGateError(w, "openai", http.StatusForbidden, "airlock_provider_disabled", "Blocked by Airlock: auto-divert target \"local\" is disabled")
+					return
+				}
+				s.handleLocalOnly(w, r, p, eng, rt, wf, rawBody, start)
+				return
+			}
+		}
+
+		if res.HasMultimodal && !wf.AllowMultimodal {
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
+			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_multimodal_blocked",
+				fmt.Sprintf("Blocked by Airlock: multimodal attachments (%s) are not allowed on cloud workflow %q; use a local_only workflow (local oMLX supports vision)", strings.Join(res.MultimodalKinds, ", "), rt.workflow))
 			return
 		}
 
@@ -546,10 +581,9 @@ func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, p *co
 }
 
 func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *config.Policy, eng *detector.Engine, rt routeInfo, wf config.WorkflowPolicy, rawBody []byte, start time.Time) {
-	// Reject incompatible non-Chat-Completions protocols cleanly instead of forwarding to oMLX for a 404.
+	// Reject incompatible Anthropic/Gemini protocols cleanly instead of forwarding to oMLX for a 404.
 	if strings.HasPrefix(rt.upstreamPath, "/v1/messages") ||
-		strings.HasPrefix(rt.upstreamPath, "/v1beta") ||
-		strings.HasPrefix(rt.upstreamPath, "/v1/responses") {
+		strings.HasPrefix(rt.upstreamPath, "/v1beta") {
 		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "protocol incompatible with local_only chat-completions backend", start)
 		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_local_protocol_mismatch",
 			fmt.Sprintf("Blocked by Airlock: workflow %q is local_only and cannot route %s to cloud (and local oMLX serves OpenAI /v1/chat/completions, not %s). Point this workflow at an OpenAI Chat Completions provider or /w/%s/local/v1.",
@@ -557,8 +591,22 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 		return
 	}
 
+	localPath := rt.upstreamPath
+	if strings.HasPrefix(localPath, "/api/v1/") {
+		localPath = strings.TrimPrefix(localPath, "/api")
+	} else if localPath == "/api/v1" {
+		localPath = "/v1"
+	}
+
 	outboundBody := rawBody
-	if len(rawBody) > 0 {
+	if strings.HasPrefix(localPath, "/v1/responses") && len(rawBody) > 0 {
+		if translated, ok := translateResponsesToChatCompletions(rawBody); ok {
+			outboundBody = translated
+			localPath = "/v1/chat/completions"
+		}
+	}
+
+	if len(outboundBody) > 0 {
 		// Build block set for local_only: always enforce BlockSecretsOnLocal;
 		// local_only workflows allow local processing of health/finance/identity/personal while blocking live secrets.
 		blockCats := map[string]bool{}
@@ -566,7 +614,7 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 			blockCats[detector.CatSecret] = true
 		}
 		if len(blockCats) > 0 {
-			_, res, err := schema.InspectAndSanitize(rawBody, eng, schema.Options{BlockSet: blockCats})
+			_, res, err := schema.InspectAndSanitize(outboundBody, eng, schema.Options{BlockSet: blockCats})
 			if err != nil {
 				s.logEvent(p, rt, string(wf.Mode), "block", http.StatusBadRequest, nil, nil, nil, "invalid JSON on local_only", start)
 				writeGateError(w, "openai", http.StatusBadRequest, "airlock_invalid_json", "Blocked: request body must be strict valid JSON")
@@ -588,18 +636,11 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 				localModel = p.Local.DefaultModel
 			}
 			if localModel != "" {
-				if rewritten, ok := rewriteModelField(rawBody, localModel); ok {
+				if rewritten, ok := rewriteModelField(outboundBody, localModel); ok {
 					outboundBody = rewritten
 				}
 			}
 		}
-	}
-
-	localPath := rt.upstreamPath
-	if strings.HasPrefix(localPath, "/api/v1/") {
-		localPath = strings.TrimPrefix(localPath, "/api")
-	} else if localPath == "/api/v1" {
-		localPath = "/v1"
 	}
 
 	outURL, err := buildTargetURLStruct(p.Local.BaseURL, localPath, "")
@@ -1254,4 +1295,62 @@ func CheckLocalHealth(baseURL, expectedModel string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// translateResponsesToChatCompletions converts an OpenAI /v1/responses request payload into
+// a standard /v1/chat/completions payload so local oMLX backends handle diverted requests seamlessly.
+func translateResponsesToChatCompletions(rawBody []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	var req map[string]any
+	if err := dec.Decode(&req); err != nil || req == nil {
+		return nil, false
+	}
+	var msgs []any
+	if inst, ok := req["instructions"].(string); ok && inst != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": inst})
+	}
+	switch inp := req["input"].(type) {
+	case string:
+		msgs = append(msgs, map[string]any{"role": "user", "content": inp})
+	case []any:
+		for _, item := range inp {
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := im["role"].(string)
+			if role == "" {
+				role = "user"
+			}
+			if content, has := im["content"]; has {
+				msgs = append(msgs, map[string]any{"role": role, "content": content})
+			}
+		}
+	default:
+		if existing, ok := req["messages"].([]any); ok {
+			msgs = existing
+		}
+	}
+	if len(msgs) == 0 {
+		return nil, false
+	}
+	out := map[string]any{
+		"model":    req["model"],
+		"messages": msgs,
+	}
+	if s, ok := req["stream"]; ok {
+		out["stream"] = s
+	}
+	if mt, ok := req["max_output_tokens"]; ok {
+		out["max_tokens"] = mt
+	}
+	if temp, ok := req["temperature"]; ok {
+		out["temperature"] = temp
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }

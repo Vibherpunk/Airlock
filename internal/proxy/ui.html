@@ -415,7 +415,7 @@ function renderWorkflows(workflows) {
     item.className = "wf-item";
     item.innerHTML = `<div class="wf-name">${name}</div>`;
     const sel = document.createElement("select");
-    [["local_only", "local_only (loopback)"], ["cloud_gated", "cloud_gated (redact+block)"], ["block_only", "block_only (strict 403)"]].forEach(([v, lbl]) => {
+    [["auto", "auto (System 1: local for sensitive, cloud+redact)"], ["local_only", "local_only (loopback)"], ["cloud_gated", "cloud_gated (redact+block)"], ["block_only", "block_only (strict 403)"]].forEach(([v, lbl]) => {
       const opt = document.createElement("option");
       opt.value = v; opt.textContent = lbl;
       if (v === cur) opt.selected = true;

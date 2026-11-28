@@ -27,16 +27,23 @@ const (
 	// ModeBlockOnly allows cloud inference only if zero sensitive findings of any
 	// configured class are detected (no mutation/redaction, strict pass-or-403).
 	ModeBlockOnly Mode = "block_only"
+
+	// ModeAuto automatically routes requests per turn: hard-blocking live credentials,
+	// silently diverting sensitive domains (health, identity, finance, multimodal, or
+	// System 1 classifier matches) to local inference, and sanitizing/restoring
+	// remaining PII/entities on cloud egress.
+	ModeAuto Mode = "auto"
 )
 
 // WorkflowPolicy controls enforcement for a named workflow.
 type WorkflowPolicy struct {
-	Mode                Mode     `json:"mode"`
-	BlockCategories     []string `json:"block_categories"`
-	RedactCategories    []string `json:"redact_categories"`
-	AllowMultimodal     bool     `json:"allow_multimodal"`
-	BlockSecretsOnLocal bool     `json:"block_secrets_on_local"`
-	LocalModelOverride  string   `json:"local_model_override,omitempty"`
+	Mode                  Mode     `json:"mode"`
+	BlockCategories       []string `json:"block_categories"`
+	RedactCategories      []string `json:"redact_categories"`
+	LocalDivertCategories []string `json:"local_divert_categories,omitempty"`
+	AllowMultimodal       bool     `json:"allow_multimodal"`
+	BlockSecretsOnLocal   bool     `json:"block_secrets_on_local"`
+	LocalModelOverride    string   `json:"local_model_override,omitempty"`
 }
 
 // LocalBackend configures the loopback-only local LLM server (e.g. oMLX / llama.cpp / Ollama).
@@ -66,6 +73,7 @@ type Policy struct {
 	SessionTTLSecs         int                       `json:"session_ttl_seconds"`
 	FormatPreservingTokens bool                      `json:"format_preserving_tokens,omitempty"`
 	EnableLocalNER         bool                      `json:"enable_local_ner,omitempty"`
+	EnableSystem1Router    bool                      `json:"enable_system1_router,omitempty"`
 	VaultPersistPath       string                    `json:"vault_persist_path,omitempty"`
 	VaultKeyPath           string                    `json:"vault_key_path,omitempty"`
 	DefaultWorkflow        string                    `json:"default_workflow"`
@@ -159,6 +167,22 @@ func DefaultCloudRedactCategories() []string {
 	}
 }
 
+// DefaultAutoDivertCategories returns categories that auto-divert to local inference in ModeAuto.
+func DefaultAutoDivertCategories() []string {
+	return []string{"identity", "health", "finance"}
+}
+
+func defaultAutoWorkflow() WorkflowPolicy {
+	return WorkflowPolicy{
+		Mode:                  ModeAuto,
+		BlockCategories:       DefaultCloudBlockCategories(),
+		RedactCategories:      DefaultCloudRedactCategories(),
+		LocalDivertCategories: DefaultAutoDivertCategories(),
+		AllowMultimodal:       false,
+		BlockSecretsOnLocal:   true,
+	}
+}
+
 func defaultCloudGatedWorkflow() WorkflowPolicy {
 	return WorkflowPolicy{
 		Mode:                ModeCloudGated,
@@ -215,8 +239,8 @@ func DefaultPolicy() *Policy {
 			"local":      "http://127.0.0.1:8000",
 		},
 		Workflows: map[string]WorkflowPolicy{
-			"coding":           defaultCloudGatedWorkflow(),
-			"personal":         defaultCloudGatedWorkflow(),
+			"coding":           defaultAutoWorkflow(),
+			"personal":         defaultAutoWorkflow(),
 			"accounting-cloud": defaultCloudGatedWorkflow(),
 			"personal-cloud":   defaultCloudGatedWorkflow(),
 			"accounting":       defaultLocalOnlyWorkflow(),
@@ -327,7 +351,7 @@ func (p *Policy) Validate() error {
 	}
 	for wfName, wf := range p.Workflows {
 		switch wf.Mode {
-		case ModeCloudGated, ModeLocalOnly, ModeBlockOnly:
+		case ModeCloudGated, ModeLocalOnly, ModeBlockOnly, ModeAuto:
 		default:
 			return fmt.Errorf("workflow %q has unknown mode %q", wfName, wf.Mode)
 		}

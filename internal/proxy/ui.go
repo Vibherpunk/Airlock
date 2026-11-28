@@ -157,19 +157,25 @@ func (s *Server) handleUIUpdate(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		m := config.Mode(modeStr)
-		if m != config.ModeLocalOnly && m != config.ModeCloudGated && m != config.ModeBlockOnly {
+		if m != config.ModeLocalOnly && m != config.ModeCloudGated && m != config.ModeBlockOnly && m != config.ModeAuto {
 			writeGateError(w, "openai", http.StatusBadRequest, "airlock_invalid_mode", "Invalid workflow mode: "+modeStr)
 			return
 		}
 		wf.Mode = m
-		// Keep security invariants satisfied when switching to cloud_gated/block_only.
+		// Keep security invariants satisfied when switching to auto/cloud_gated/block_only.
 		if m != config.ModeLocalOnly {
-			if m == config.ModeCloudGated {
+			if m == config.ModeAuto {
 				wf.BlockCategories = config.DefaultCloudBlockCategories()
 				wf.RedactCategories = config.DefaultCloudRedactCategories()
+				wf.LocalDivertCategories = config.DefaultAutoDivertCategories()
+			} else if m == config.ModeCloudGated {
+				wf.BlockCategories = config.DefaultCloudBlockCategories()
+				wf.RedactCategories = config.DefaultCloudRedactCategories()
+				wf.LocalDivertCategories = nil
 			} else {
 				wf.BlockCategories = append(config.DefaultCloudBlockCategories(), config.DefaultCloudRedactCategories()...)
 				wf.RedactCategories = nil
+				wf.LocalDivertCategories = nil
 			}
 			wf.AllowMultimodal = false
 		} else {

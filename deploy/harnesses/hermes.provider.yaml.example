@@ -1,0 +1,22 @@
+# Hermes (~/.hermes/config.yaml) custom_providers snippets
+# Important: Hermes refuses to forward cloud API keys to 127.0.0.1 unless key_env (or api_key)
+# is explicitly set on the custom provider entry. Also note that Hermes `model.base_url: agy://local`
+# bypasses env vars unless you explicitly select one of these providers.
+custom_providers:
+  - name: airlock-coding-openrouter
+    base_url: http://127.0.0.1:8440/h/hermes/w/coding/openrouter/api/v1
+    key_env: OPENROUTER_API_KEY
+    model: deepseek/deepseek-v4-pro
+  - name: airlock-coding-anthropic
+    base_url: http://127.0.0.1:8440/h/hermes/w/coding/anthropic
+    key_env: ANTHROPIC_API_KEY
+    model: claude-sonnet-5-5
+  - name: airlock-finance-local
+    base_url: http://127.0.0.1:8440/h/hermes/w/finance/local/v1
+    model: Qwen3.6-35B-A3B-oQ3e-mtp
+  - name: airlock-health-local
+    base_url: http://127.0.0.1:8440/h/hermes/w/health/local/v1
+    model: Qwen3.6-35B-A3B-oQ3e-mtp
+  - name: airlock-accounting-local
+    base_url: http://127.0.0.1:8440/h/hermes/w/accounting/local/v1
+    model: Qwen3.6-35B-A3B-oQ3e-mtp

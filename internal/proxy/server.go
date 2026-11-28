@@ -1,0 +1,1215 @@
+package proxy
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Vibherpunk/airlock/internal/audit"
+	"github.com/Vibherpunk/airlock/internal/config"
+	"github.com/Vibherpunk/airlock/internal/detector"
+	"github.com/Vibherpunk/airlock/internal/schema"
+	"github.com/Vibherpunk/airlock/internal/stream"
+	"github.com/Vibherpunk/airlock/internal/vault"
+)
+
+var geminiKeyShapeRe = regexp.MustCompile(`^AIza[0-9A-Za-z\-_]{35}$`)
+
+// Server is the Airlock fail-closed local HTTP egress gate.
+type Server struct {
+	mu           sync.RWMutex
+	policy       *config.Policy
+	policyPath   string
+	csrfToken    string
+	engine       *detector.Engine
+	sessions     *vault.Store
+	auditor      *audit.Logger
+	cloudClient  *http.Client
+	localClient  *http.Client
+	authToken    []byte
+	localAPIKey  string
+	allowedHosts map[string]bool
+	sem          chan struct{}
+}
+
+// NewServer constructs a hardened Airlock proxy server from a validated Policy.
+func NewServer(p *config.Policy, auditor *audit.Logger) (*Server, error) {
+	return NewServerWithPath(p, "", auditor)
+}
+
+// NewServerWithPath constructs an Airlock proxy server that persists live UI updates to policyPath.
+func NewServerWithPath(p *config.Policy, policyPath string, auditor *audit.Logger) (*Server, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	var authTok []byte
+	if p.RequireAuth {
+		b, err := os.ReadFile(p.AuthTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("require_auth enabled but cannot read auth_token_file %s: %w", p.AuthTokenFile, err)
+		}
+		authTok = bytes.TrimSpace(b)
+		if len(authTok) < 16 {
+			return nil, fmt.Errorf("auth_token_file must contain at least 16 bytes")
+		}
+	}
+	var localKey string
+	if p.Local.APIKeyFile != "" {
+		b, err := os.ReadFile(p.Local.APIKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read local.api_key_file %s (fail-closed): %w", p.Local.APIKeyFile, err)
+		}
+		localKey = strings.TrimSpace(string(b))
+	}
+
+	allowedHosts := buildAllowedHosts(p)
+
+	// Pin localTransport to the exact configured local backend host:port AND dial the verified
+	// loopback IP directly (eliminates DNS TOCTOU and prevents escape to other loopback ports like :8011).
+	localURL, err := url.Parse(p.Local.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse local.base_url: %w", err)
+	}
+	expectedLocalHost := strings.ToLower(localURL.Hostname())
+	expectedLocalPort := localURL.Port()
+	if expectedLocalPort == "" {
+		if localURL.Scheme == "https" {
+			expectedLocalPort = "443"
+		} else {
+			expectedLocalPort = "80"
+		}
+	}
+
+	localDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	localTransport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid local addr %q: %w", addr, err)
+			}
+			if strings.ToLower(host) != expectedLocalHost || port != expectedLocalPort {
+				return nil, fmt.Errorf("local_only invariant: refused dial to %s (only %s:%s allowed)", addr, expectedLocalHost, expectedLocalPort)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("cannot resolve local host %q", host)
+			}
+			for _, ip := range ips {
+				if !ip.IP.IsLoopback() {
+					return nil, fmt.Errorf("local_only invariant violated: %q resolved to non-loopback IP %s", host, ip.IP)
+				}
+			}
+			// Dial the verified loopback IP directly (no second DNS lookup).
+			return localDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+		MaxIdleConns:        32,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+
+	cloudTransport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:        64,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	maxConc := p.MaxConcurrent
+	if maxConc <= 0 {
+		maxConc = 64
+	}
+
+	return &Server{
+		policy:       p,
+		policyPath:   policyPath,
+		csrfToken:    generateCSRFToken(),
+		engine:       detector.NewEngine(p.CustomEntities, p.SensitivePaths),
+		sessions:     vault.NewStore(p.SessionTTL()),
+		auditor:      auditor,
+		cloudClient:  &http.Client{Transport: cloudTransport, Timeout: 0, CheckRedirect: noRedirect},
+		localClient:  &http.Client{Transport: localTransport, Timeout: 0, CheckRedirect: noRedirect},
+		authToken:    authTok,
+		localAPIKey:  localKey,
+		allowedHosts: allowedHosts,
+		sem:          make(chan struct{}, maxConc),
+	}, nil
+}
+
+func buildAllowedHosts(p *config.Policy) map[string]bool {
+	_, listenPort, _ := net.SplitHostPort(p.ListenAddr)
+	allowedHosts := map[string]bool{
+		"127.0.0.1": true,
+		"localhost": true,
+		"[::1]":     true,
+		"::1":       true,
+	}
+	if listenPort != "" {
+		allowedHosts["127.0.0.1:"+listenPort] = true
+		allowedHosts["localhost:"+listenPort] = true
+		allowedHosts["[::1]:"+listenPort] = true
+	}
+	for _, eh := range p.ExtraHosts {
+		eh = strings.ToLower(strings.TrimSpace(eh))
+		if eh == "" {
+			continue
+		}
+		allowedHosts[eh] = true
+		if listenPort != "" && !strings.Contains(eh, ":") {
+			allowedHosts[eh+":"+listenPort] = true
+		}
+	}
+	return allowedHosts
+}
+
+func (s *Server) getPolicy() *config.Policy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.policy
+}
+
+func (s *Server) getEngine() *detector.Engine {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.engine
+}
+
+func (s *Server) applyPolicy(p *config.Policy) {
+	eng := detector.NewEngine(p.CustomEntities, p.SensitivePaths)
+	hosts := buildAllowedHosts(p)
+	s.mu.Lock()
+	s.policy = p
+	s.engine = eng
+	s.allowedHosts = hosts
+	s.mu.Unlock()
+}
+
+// Close releases background resources (vault reaper goroutine).
+func (s *Server) Close() {
+	if s.sessions != nil {
+		s.sessions.Close()
+	}
+}
+
+// Handler returns the http.Handler for the Airlock server.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(s.serveHTTP)
+}
+
+type routeInfo struct {
+	harness      string
+	workflow     string
+	workflowPath bool
+	provider     string
+	upstreamPath string
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	p := s.getPolicy()
+	eng := s.getEngine()
+
+	// Bounded concurrency guard against OOM / DoS from concurrent large payloads.
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		writeGateError(w, "openai", http.StatusTooManyRequests, "airlock_overloaded", "Too many concurrent requests")
+		return
+	}
+
+	// 1. Anti-DNS-rebinding guard (rejects empty or non-allowlisted Host on all routes including /ui).
+	if !s.isAllowedHost(r.Host) {
+		writeGateError(w, "openai", http.StatusForbidden, "airlock_host_rejected", "Host header rejected (DNS rebinding protection)")
+		return
+	}
+
+	// 1b. Local control UI (/ui and /ui/api/*) with per-boot CSRF & same-origin checks.
+	if r.URL.Path == "/ui" || strings.HasPrefix(r.URL.Path, "/ui/") {
+		if p.RequireAuth {
+			got := []byte(strings.TrimSpace(r.Header.Get("X-Airlock-Token")))
+			if subtle.ConstantTimeCompare(got, s.authToken) != 1 {
+				writeGateError(w, "openai", http.StatusUnauthorized, "airlock_auth_required", "Missing or invalid X-Airlock-Token")
+				return
+			}
+		}
+		s.handleUI(w, r)
+		return
+	}
+
+	// Anti-browser-SSRF guard on all LLM proxy and health routes.
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Sec-Fetch-Mode") != "" || r.Header.Get("Sec-Fetch-Dest") != "" || r.Header.Get("Sec-Fetch-User") != "" {
+		writeGateError(w, "openai", http.StatusForbidden, "airlock_browser_origin_rejected", "Cross-origin browser requests to Airlock are blocked")
+		return
+	}
+
+	// 2. Optional mandatory gate auth token (constant-time compare) BEFORE exposing /health metadata.
+	if p.RequireAuth {
+		got := []byte(strings.TrimSpace(r.Header.Get("X-Airlock-Token")))
+		if subtle.ConstantTimeCompare(got, s.authToken) != 1 {
+			writeGateError(w, "openai", http.StatusUnauthorized, "airlock_auth_required", "Missing or invalid X-Airlock-Token")
+			return
+		}
+	}
+
+	// 3. Local health endpoint (zero sensitive data exposed).
+	if r.Method == http.MethodGet && r.URL.Path == "/health" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":          "ok",
+			"enabled":         p.IsEnabled(),
+			"active_sessions": s.sessions.ActiveSessions(),
+		})
+		return
+	}
+
+	// 4. Strictly validate raw path & parse route (fail closed on traversal, //, ?, #, %2f, %2e).
+	rt, routeErr := s.parseRouteStrict(p, r)
+	if routeErr != nil {
+		s.logEvent(p, rt, "", "block", http.StatusBadRequest, nil, nil, nil, routeErr.Error(), start)
+		writeGateError(w, "openai", http.StatusBadRequest, "airlock_invalid_route", routeErr.Error())
+		return
+	}
+
+	// 5. Read & bound request body + strict multi-header Content-Encoding enforcement (fail-closed!).
+	rawBody, errStatus, errCode, errMsg := s.readAndDecodeBody(p, r)
+	if errStatus != 0 {
+		s.logEvent(p, rt, "", "block", errStatus, nil, nil, nil, errMsg, start)
+		writeGateError(w, rt.provider, errStatus, errCode, errMsg)
+		return
+	}
+
+	// 5b. Gate paused (passthrough): forward directly without blocking/redaction/local-diversion.
+	if !p.IsEnabled() {
+		s.handlePassthrough(w, r, p, rt, rawBody, start)
+		return
+	}
+
+	wf, ok := p.Workflows[rt.workflow]
+	if !ok {
+		s.logEvent(p, rt, "", "block", http.StatusForbidden, nil, nil, nil, "unknown workflow", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_unknown_workflow", fmt.Sprintf("Unknown workflow %q (fail-closed)", rt.workflow))
+		return
+	}
+
+	// 6. LOCAL_ONLY MODE: force strictly to loopback local backend, never touch cloud!
+	if wf.Mode == config.ModeLocalOnly || rt.provider == "local" {
+		if p.IsProviderDisabled("local") {
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "provider disabled", start)
+			writeGateError(w, "openai", http.StatusForbidden, "airlock_provider_disabled", "Blocked by Airlock: provider \"local\" is disabled")
+			return
+		}
+		s.handleLocalOnly(w, r, p, eng, rt, wf, rawBody, start)
+		return
+	}
+
+	// 6b. Check if target cloud provider is disabled via policy/UI.
+	if p.IsProviderDisabled(rt.provider) {
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "provider disabled", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_provider_disabled", fmt.Sprintf("Blocked by Airlock: provider %q is disabled", rt.provider))
+		return
+	}
+
+	// 7. CLOUD_GATED / BLOCK_ONLY MODE: scan URL path, strict query string, and outbound headers first!
+	blockSet := toSet(wf.BlockCategories)
+	redactSet := toSet(wf.RedactCategories)
+	if wf.Mode == config.ModeBlockOnly {
+		for k := range redactSet {
+			blockSet[k] = true
+		}
+		redactSet = nil
+	}
+
+	// Scan upstream path segments for sensitive data (prevents path exfiltration).
+	if pathHits := filterFindings(eng.Scan(rt.upstreamPath), blockSet, redactSet); len(pathHits) > 0 {
+		rc, cc := tallyFindings(pathHits)
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, rc, cc, nil, "sensitive data in URL path", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_path_blocked", "Blocked: sensitive data detected in URL path")
+		return
+	}
+
+	// Strictly parse & scan RawQuery (fail closed on malformed % escapes or semicolons!).
+	if r.URL.RawQuery != "" {
+		if qHits, qErr := s.scanQueryStrict(eng, r.URL.RawQuery, rt.provider, blockSet, redactSet); qErr != nil {
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusBadRequest, nil, nil, nil, "malformed query string", start)
+			writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_query", "Blocked (fail-closed): malformed URL query string")
+			return
+		} else if len(qHits) > 0 {
+			rc, cc := tallyFindings(qHits)
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, rc, cc, nil, "sensitive data in URL query", start)
+			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_query_blocked", "Blocked: sensitive data detected in URL query parameters")
+			return
+		}
+	}
+
+	// Scan non-auth outbound headers that will be copied to cloud.
+	if hdrHits := s.scanOutboundHeaders(eng, r.Header, blockSet); len(hdrHits) > 0 {
+		rc, cc := tallyFindings(hdrHits)
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, rc, cc, nil, "sensitive data in outbound headers", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_header_blocked", "Blocked: sensitive data detected in outbound HTTP header")
+		return
+	}
+
+	upstreamBase, ok := p.Upstreams[rt.provider]
+	if !ok {
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "unknown upstream provider", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_unknown_provider", fmt.Sprintf("Unknown upstream provider %q (fail-closed)", rt.provider))
+		return
+	}
+
+	sessID := s.sessionID(r, rt, rawBody)
+	var sess *vault.Session
+	if wf.Mode == config.ModeCloudGated && len(redactSet) > 0 {
+		sess = s.sessions.Get(sessID)
+	}
+
+	outboundBody := rawBody
+	var walkRes *schema.WalkResult
+	if len(rawBody) > 0 {
+		opts := schema.Options{
+			BlockSet:  blockSet,
+			RedactSet: redactSet,
+			Session:   sess,
+		}
+		sanitized, res, err := schema.InspectAndSanitize(rawBody, eng, opts)
+		if err != nil {
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusBadRequest, nil, nil, nil, "fail-closed: invalid JSON body", start)
+			writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_json", "Blocked (fail-closed): cloud-bound inference body must be strict valid JSON without duplicate keys")
+			return
+		}
+		walkRes = res
+
+		if res.HasMultimodal && !wf.AllowMultimodal {
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
+			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_multimodal_blocked",
+				fmt.Sprintf("Blocked by Airlock: multimodal attachments (%s) are not allowed on cloud workflow %q; use a local_only workflow (local oMLX supports vision)", strings.Join(res.MultimodalKinds, ", "), rt.workflow))
+			return
+		}
+
+		if len(res.BlockFindings) > 0 {
+			ruleCounts, catCounts := tallyFindings(res.BlockFindings)
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, ruleCounts, catCounts, nil, "sensitive content blocked", start)
+			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_egress_blocked",
+				fmt.Sprintf("Blocked by Airlock [%s/%s]: detected %s (%s). Keep credentials in env vars; route health/identity/finance/accounting workflows to local_only.",
+					rt.harness, rt.workflow, strings.Join(sortedKeys(catCounts), ", "), strings.Join(sortedKeys(ruleCounts), ", ")))
+			return
+		}
+
+		outboundBody = sanitized
+		if r.Method == http.MethodPost && (p.CloudModelOverride != "" || p.ReasoningEffort != "") {
+			if patched, ok := applyCloudOverrides(outboundBody, rt.provider, rt.upstreamPath, p.CloudModelOverride, p.ReasoningEffort); ok {
+				outboundBody = patched
+			}
+		}
+	}
+
+	// 8. Build upstream request structurally (no url.Parse string concatenation injection).
+	outURL, err := buildTargetURLStruct(upstreamBase, rt.upstreamPath, r.URL.RawQuery)
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadRequest, nil, nil, nil, "invalid upstream URL", start)
+		writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_url", "Failed to construct upstream URL")
+		return
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(outboundBody))
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadGateway, nil, nil, nil, "request build error", start)
+		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_request_error", "Failed to build upstream request")
+		return
+	}
+	copyAllowedHeaders(outReq.Header, r.Header)
+	outReq.Header.Del("Accept-Encoding")
+
+	resp, err := s.cloudClient.Do(outReq)
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadGateway, nil, nil, nil, "upstream unreachable", start)
+		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_upstream_unreachable", "Upstream provider unreachable")
+		return
+	}
+	defer resp.Body.Close()
+
+	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, sess)
+	action := "allow"
+	var ruleCounts map[string]int
+	if walkRes != nil && walkRes.RedactedCount > 0 {
+		action = "redact_forward"
+		ruleCounts = walkRes.RedactedRules
+	}
+	reason := ""
+	if streamErr != nil {
+		action = "error"
+		reason = "upstream response error"
+	}
+	s.logEvent(p, rt, string(wf.Mode), action, finalStatus, ruleCounts, nil, nil, reason, start)
+	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, p *config.Policy, rt routeInfo, rawBody []byte, start time.Time) {
+	upstreamBase, ok := p.Upstreams[rt.provider]
+	if !ok {
+		s.logEvent(p, rt, "passthrough", "block", http.StatusForbidden, nil, nil, nil, "unknown upstream provider", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_unknown_provider", fmt.Sprintf("Unknown upstream provider %q", rt.provider))
+		return
+	}
+	outURL, err := buildTargetURLStruct(upstreamBase, rt.upstreamPath, r.URL.RawQuery)
+	if err != nil {
+		s.logEvent(p, rt, "passthrough", "error", http.StatusBadRequest, nil, nil, nil, "invalid upstream URL", start)
+		writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_url", "Failed to construct upstream URL")
+		return
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(rawBody))
+	if err != nil {
+		s.logEvent(p, rt, "passthrough", "error", http.StatusBadGateway, nil, nil, nil, "request build error", start)
+		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_request_error", "Failed to build upstream request")
+		return
+	}
+	client := s.cloudClient
+	if rt.provider == "local" {
+		client = s.localClient
+		outReq.Header.Set("Content-Type", "application/json")
+		if accept := r.Header.Get("Accept"); accept != "" {
+			outReq.Header.Set("Accept", accept)
+		}
+		if s.localAPIKey != "" {
+			outReq.Header.Set("Authorization", "Bearer "+s.localAPIKey)
+		}
+	} else {
+		copyAllowedHeaders(outReq.Header, r.Header)
+		outReq.Header.Del("Accept-Encoding")
+	}
+
+	resp, err := client.Do(outReq)
+	if err != nil {
+		s.logEvent(p, rt, "passthrough", "error", http.StatusBadGateway, nil, nil, nil, "upstream unreachable", start)
+		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_upstream_unreachable", "Upstream provider unreachable")
+		return
+	}
+	defer resp.Body.Close()
+
+	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, nil)
+	action := "passthrough"
+	reason := "airlock paused"
+	if streamErr != nil {
+		action = "error"
+		reason = "upstream response error"
+	}
+	s.logEvent(p, rt, "passthrough", action, finalStatus, nil, nil, nil, reason, start)
+	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *config.Policy, eng *detector.Engine, rt routeInfo, wf config.WorkflowPolicy, rawBody []byte, start time.Time) {
+	// Reject incompatible non-Chat-Completions protocols cleanly instead of forwarding to oMLX for a 404.
+	if strings.HasPrefix(rt.upstreamPath, "/v1/messages") ||
+		strings.HasPrefix(rt.upstreamPath, "/v1beta") ||
+		strings.HasPrefix(rt.upstreamPath, "/v1/responses") {
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, nil, "protocol incompatible with local_only chat-completions backend", start)
+		writeGateError(w, rt.provider, http.StatusForbidden, "airlock_local_protocol_mismatch",
+			fmt.Sprintf("Blocked by Airlock: workflow %q is local_only and cannot route %s to cloud (and local oMLX serves OpenAI /v1/chat/completions, not %s). Point this workflow at an OpenAI Chat Completions provider or /w/%s/local/v1.",
+				rt.workflow, rt.upstreamPath, rt.upstreamPath, rt.workflow))
+		return
+	}
+
+	outboundBody := rawBody
+	if len(rawBody) > 0 {
+		// Build block set for local_only: always enforce BlockSecretsOnLocal;
+		// local_only workflows allow local processing of health/finance/identity/personal while blocking live secrets.
+		blockCats := map[string]bool{}
+		if wf.BlockSecretsOnLocal {
+			blockCats[detector.CatSecret] = true
+		}
+		if len(blockCats) > 0 {
+			_, res, err := schema.InspectAndSanitize(rawBody, eng, schema.Options{BlockSet: blockCats})
+			if err != nil {
+				s.logEvent(p, rt, string(wf.Mode), "block", http.StatusBadRequest, nil, nil, nil, "invalid JSON on local_only", start)
+				writeGateError(w, "openai", http.StatusBadRequest, "airlock_invalid_json", "Blocked: request body must be strict valid JSON")
+				return
+			}
+			if len(res.BlockFindings) > 0 {
+				ruleCounts, catCounts := tallyFindings(res.BlockFindings)
+				s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, ruleCounts, catCounts, nil, "secret blocked on local_only route", start)
+				writeGateError(w, "openai", http.StatusForbidden, "airlock_secret_blocked",
+					fmt.Sprintf("Blocked by Airlock [%s/%s]: live credential detected (%s). Keep credentials in environment variables, not prompts.",
+						rt.harness, rt.workflow, strings.Join(sortedKeys(ruleCounts), ", ")))
+				return
+			}
+		}
+
+		if rt.provider != "local" || wf.LocalModelOverride != "" {
+			localModel := wf.LocalModelOverride
+			if localModel == "" {
+				localModel = p.Local.DefaultModel
+			}
+			if localModel != "" {
+				if rewritten, ok := rewriteModelField(rawBody, localModel); ok {
+					outboundBody = rewritten
+				}
+			}
+		}
+	}
+
+	localPath := rt.upstreamPath
+	if strings.HasPrefix(localPath, "/api/v1/") {
+		localPath = strings.TrimPrefix(localPath, "/api")
+	} else if localPath == "/api/v1" {
+		localPath = "/v1"
+	}
+
+	outURL, err := buildTargetURLStruct(p.Local.BaseURL, localPath, "")
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadRequest, nil, nil, nil, "invalid local URL", start)
+		writeGateError(w, "openai", http.StatusBadRequest, "airlock_invalid_url", "Failed to build local URL")
+		return
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(outboundBody))
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusInternalServerError, nil, nil, nil, "local request build error", start)
+		writeGateError(w, "openai", http.StatusInternalServerError, "airlock_local_request_error", "Failed to build local backend request")
+		return
+	}
+	// Strip cloud provider API keys so they are never forwarded to the local server!
+	outReq.Header.Set("Content-Type", "application/json")
+	if accept := r.Header.Get("Accept"); accept != "" {
+		outReq.Header.Set("Accept", accept)
+	}
+	if s.localAPIKey != "" {
+		outReq.Header.Set("Authorization", "Bearer "+s.localAPIKey)
+	}
+
+	resp, err := s.localClient.Do(outReq)
+	if err != nil {
+		s.logEvent(p, rt, string(wf.Mode), "block", http.StatusServiceUnavailable, nil, nil, nil, "local_only backend unreachable (fail-closed)", start)
+		writeGateError(w, "openai", http.StatusServiceUnavailable, "airlock_local_unavailable",
+			fmt.Sprintf("Airlock fail-closed: workflow %q requires local inference (%s), which is unreachable. Will NOT fall back to cloud.", rt.workflow, p.Local.BaseURL))
+		return
+	}
+	defer resp.Body.Close()
+
+	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, nil)
+	s.logEvent(p, rt, string(wf.Mode), "local_route", finalStatus, nil, nil, nil, "routed to loopback local backend", start)
+	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
+		panic(http.ErrAbortHandler)
+	}
+}
+
+var errAbortStream = errors.New("abort incomplete stream")
+
+var hopByHopHeaders = map[string]bool{
+	"connection":          true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+}
+
+func (s *Server) writeUpstreamResponse(p *config.Policy, w http.ResponseWriter, resp *http.Response, sess *vault.Session) (int, error) {
+	// Collect dynamic Connection-nominated hop-by-hop headers.
+	extraHop := map[string]bool{}
+	for _, c := range resp.Header.Values("Connection") {
+		for _, tok := range strings.Split(c, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				extraHop[t] = true
+			}
+		}
+	}
+
+	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if hopByHopHeaders[lk] || extraHop[lk] || lk == "content-length" {
+			continue
+		}
+		// Only strip Content-Encoding if Go's transport actually decompressed it.
+		if lk == "content-encoding" && (resp.Uncompressed || strings.EqualFold(resp.Header.Get("Content-Encoding"), "identity")) {
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+
+	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if isSSE {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(resp.StatusCode)
+		flusher, _ := w.(http.Flusher)
+		var flushFn func()
+		if flusher != nil {
+			flushFn = flusher.Flush
+		}
+		if err := stream.RehydrateSSE(w, resp.Body, sess, flushFn); err != nil {
+			return resp.StatusCode, errAbortStream
+		}
+		return resp.StatusCode, nil
+	}
+
+	maxResp := p.MaxBodyBytes * 2
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+	if err != nil {
+		writeGateError(w, "openai", http.StatusBadGateway, "airlock_upstream_read_error", "Failed to read upstream response")
+		return http.StatusBadGateway, err
+	}
+	if int64(len(body)) > maxResp {
+		writeGateError(w, "openai", http.StatusBadGateway, "airlock_response_too_large", "Upstream response exceeded Airlock size cap (fail-closed)")
+		return http.StatusBadGateway, errors.New("response too large")
+	}
+
+	if sess != nil && sess.HasTokens() && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		rehydrated, err := schema.RehydrateJSON(body, sess)
+		if err != nil {
+			if bytes.Contains(body, []byte(vault.TokenPrefix)) {
+				writeGateError(w, "openai", http.StatusBadGateway, "airlock_rehydrate_error", "Failed to safely rehydrate upstream JSON response")
+				return http.StatusBadGateway, err
+			}
+		} else {
+			body = rehydrated
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(body)
+	return resp.StatusCode, nil
+}
+
+func (s *Server) parseRouteStrict(p *config.Policy, r *http.Request) (routeInfo, error) {
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	lowerRaw := strings.ToLower(rawPath)
+	// Reject traversal, double-slashes, query/fragment smuggling (%3f / ? / #), backslashes, and encoded slashes/dots fail-closed.
+	if strings.Contains(rawPath, "//") ||
+		strings.Contains(r.URL.Path, "//") ||
+		strings.Contains(r.URL.Path, "?") ||
+		strings.Contains(r.URL.Path, "#") ||
+		strings.Contains(r.URL.Path, "\\") ||
+		strings.Contains(lowerRaw, "%2f") ||
+		strings.Contains(lowerRaw, "%2e") ||
+		strings.Contains(lowerRaw, "%5c") ||
+		strings.Contains(lowerRaw, "%3f") ||
+		strings.Contains(lowerRaw, "%23") {
+		return routeInfo{}, errors.New("malformed or ambiguous request path rejected (fail-closed)")
+	}
+	for _, seg := range strings.Split(r.URL.Path, "/") {
+		if seg == "." || seg == ".." {
+			return routeInfo{}, errors.New("path traversal segment rejected (fail-closed)")
+		}
+	}
+
+	rt := routeInfo{
+		harness:  strings.ToLower(strings.TrimSpace(r.Header.Get("X-Airlock-Harness"))),
+		workflow: strings.ToLower(strings.TrimSpace(r.Header.Get("X-Airlock-Workflow"))),
+	}
+	path := r.URL.Path
+
+	// Parse optional /h/<harness> prefix.
+	if strings.HasPrefix(path, "/h/") {
+		rest := strings.TrimPrefix(path, "/h/")
+		h, after, hasSlash := strings.Cut(rest, "/")
+		if h == "" {
+			return rt, errors.New("empty harness segment in /h/ prefix")
+		}
+		rt.harness = strings.ToLower(h)
+		if hasSlash {
+			path = "/" + after
+		} else {
+			path = "/"
+		}
+	}
+
+	// Parse optional /w/<workflow> prefix (takes strict precedence over X-Airlock-Workflow header).
+	if strings.HasPrefix(path, "/w/") {
+		rest := strings.TrimPrefix(path, "/w/")
+		wf, after, hasSlash := strings.Cut(rest, "/")
+		if wf == "" {
+			return rt, errors.New("empty workflow segment in /w/ prefix")
+		}
+		rt.workflow = strings.ToLower(wf)
+		rt.workflowPath = true
+		if hasSlash {
+			path = "/" + after
+		} else {
+			path = "/"
+		}
+	}
+
+	// Reject out-of-order /h/ or /w/ segments so /w/health/h/goose/... never silently degrades.
+	if strings.HasPrefix(path, "/h/") || strings.HasPrefix(path, "/w/") {
+		return rt, errors.New("misordered /h/ and /w/ route prefixes (expected /h/<harness>/w/<workflow>/...)")
+	}
+
+	if rt.harness == "" {
+		rt.harness = "generic"
+	}
+	if rt.workflow == "" {
+		rt.workflow = p.DefaultWorkflow
+	}
+
+	trimmed := strings.TrimPrefix(path, "/")
+	seg, rest, hasSlash := strings.Cut(trimmed, "/")
+	if _, ok := p.Upstreams[seg]; ok {
+		rt.provider = seg
+		if hasSlash {
+			rt.upstreamPath = "/" + rest
+		} else {
+			rt.upstreamPath = "/"
+		}
+		return rt, nil
+	}
+
+	rt.upstreamPath = path
+	switch {
+	case strings.HasPrefix(path, "/v1/messages"):
+		rt.provider = "anthropic"
+	case strings.HasPrefix(path, "/v1beta/"):
+		rt.provider = "gemini"
+	case strings.HasPrefix(path, "/api/v1/"):
+		rt.provider = "openrouter"
+	default:
+		rt.provider = "openai"
+	}
+	return rt, nil
+}
+
+func (s *Server) readAndDecodeBody(p *config.Policy, r *http.Request) ([]byte, int, string, string) {
+	if r.Body == nil {
+		return nil, 0, "", ""
+	}
+	limited := io.LimitReader(r.Body, p.MaxBodyBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, http.StatusBadRequest, "airlock_read_error", "Failed to read request body"
+	}
+	if int64(len(raw)) > p.MaxBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge, "airlock_body_too_large",
+			fmt.Sprintf("Blocked (fail-closed): request body exceeds max_body_bytes (%d)", p.MaxBodyBytes)
+	}
+	if len(raw) == 0 {
+		return raw, 0, "", ""
+	}
+
+	// Inspect ALL Content-Encoding headers and comma-separated tokens (no multi-header differential).
+	var encodings []string
+	for _, hv := range r.Header.Values("Content-Encoding") {
+		for _, tok := range strings.Split(hv, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				encodings = append(encodings, t)
+			}
+		}
+	}
+	if len(encodings) == 0 || (len(encodings) == 1 && encodings[0] == "identity") {
+		return raw, 0, "", ""
+	}
+	if len(encodings) == 1 && encodings[0] == "gzip" {
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, http.StatusBadRequest, "airlock_invalid_gzip", "Blocked (fail-closed): malformed gzip request body"
+		}
+		defer gr.Close()
+		decompressed, err := io.ReadAll(io.LimitReader(gr, p.MaxBodyBytes+1))
+		if err != nil {
+			return nil, http.StatusBadRequest, "airlock_invalid_gzip", "Blocked (fail-closed): failed to decompress gzip body"
+		}
+		if int64(len(decompressed)) > p.MaxBodyBytes {
+			return nil, http.StatusRequestEntityTooLarge, "airlock_body_too_large", "Blocked (fail-closed): decompressed gzip body exceeds max_body_bytes"
+		}
+		return decompressed, 0, "", ""
+	}
+	return nil, http.StatusUnsupportedMediaType, "airlock_unsupported_encoding",
+		fmt.Sprintf("Blocked (fail-closed): unsupported Content-Encoding %q", strings.Join(encodings, ","))
+}
+
+func (s *Server) scanQueryStrict(eng *detector.Engine, rawQuery, provider string, blockSet, redactSet map[string]bool) ([]detector.Finding, error) {
+	if strings.Contains(rawQuery, ";") {
+		return nil, errors.New("semicolon query separator rejected")
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, err
+	}
+	var hits []detector.Finding
+	for k, list := range vals {
+		for _, v := range list {
+			// Only exempt Gemini's ?key= parameter when value strictly matches a Google API key shape.
+			if provider == "gemini" && strings.EqualFold(k, "key") && geminiKeyShapeRe.MatchString(v) {
+				continue
+			}
+			hits = append(hits, filterFindings(eng.Scan(k+"="+v), blockSet, redactSet)...)
+		}
+	}
+	return hits, nil
+}
+
+func (s *Server) scanOutboundHeaders(eng *detector.Engine, h http.Header, blockSet map[string]bool) []detector.Finding {
+	var hits []detector.Finding
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		if !allowedOutboundHeaders[lk] {
+			continue
+		}
+		// Skip provider auth headers themselves (they legitimately carry the provider's API key).
+		if lk == "authorization" || lk == "x-api-key" || lk == "x-goog-api-key" {
+			continue
+		}
+		for _, v := range vals {
+			for _, f := range eng.Scan(k + ": " + v) {
+				if blockSet[f.Category] {
+					hits = append(hits, f)
+				}
+			}
+		}
+	}
+	return hits
+}
+
+func filterFindings(all []detector.Finding, blockSet, redactSet map[string]bool) []detector.Finding {
+	var out []detector.Finding
+	for _, f := range all {
+		if blockSet[f.Category] || redactSet[f.Category] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (s *Server) sessionID(r *http.Request, rt routeInfo, rawBody []byte) string {
+	auth := r.Header.Get("Authorization")
+	if auth == "" {
+		auth = r.Header.Get("x-api-key")
+	}
+	if auth == "" {
+		auth = r.Header.Get("x-goog-api-key")
+	}
+	if auth == "" && rt.provider == "gemini" {
+		auth = r.URL.Query().Get("key")
+	}
+	authHash := sha256.Sum256([]byte(auth))
+	authTag := hex.EncodeToString(authHash[:8])
+
+	if explicit := strings.TrimSpace(r.Header.Get("X-Airlock-Session")); explicit != "" {
+		// Bind explicit session ID to authHash + provider so another caller cannot hijack sessions.
+		return fmt.Sprintf("%s:%s:%s:%s:%s", rt.harness, rt.workflow, rt.provider, authTag, explicit)
+	}
+
+	// Derive stable per-conversation fingerprint (prompt_cache_key, previous_response_id, or first message hash)
+	// so parallel conversations sharing one API key do NOT bleed tokens across projects!
+	convFP := deriveConversationFingerprint(rawBody)
+	sum := sha256.Sum256([]byte(rt.harness + "|" + rt.workflow + "|" + rt.provider + "|" + authTag + "|" + convFP))
+	return hex.EncodeToString(sum[:16])
+}
+
+func deriveConversationFingerprint(rawBody []byte) string {
+	if len(rawBody) == 0 {
+		return "empty"
+	}
+	var m map[string]any
+	if err := json.Unmarshal(rawBody, &m); err != nil {
+		return "raw"
+	}
+	if k, ok := m["prompt_cache_key"].(string); ok && k != "" {
+		return "pck:" + k
+	}
+	if k, ok := m["previous_response_id"].(string); ok && k != "" {
+		return "pri:" + k
+	}
+	// Hash first user/system message (stable prefix across multi-turn conversation).
+	if msgs, ok := m["messages"].([]any); ok && len(msgs) > 0 {
+		b, _ := json.Marshal(msgs[0])
+		h := sha256.Sum256(b)
+		return "m0:" + hex.EncodeToString(h[:8])
+	}
+	if contents, ok := m["contents"].([]any); ok && len(contents) > 0 {
+		b, _ := json.Marshal(contents[0])
+		h := sha256.Sum256(b)
+		return "c0:" + hex.EncodeToString(h[:8])
+	}
+	return "default"
+}
+
+func (s *Server) isAllowedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
+	}
+	s.mu.RLock()
+	ok := s.allowedHosts[h]
+	s.mu.RUnlock()
+	return ok
+}
+
+// sanitizeAuditPath removes dynamic path tails so audit logs never persist sensitive path segments.
+func sanitizeAuditPath(p string) string {
+	switch {
+	case strings.HasPrefix(p, "/v1/chat/completions"):
+		return "/v1/chat/completions"
+	case strings.HasPrefix(p, "/api/v1/chat/completions"):
+		return "/api/v1/chat/completions"
+	case strings.HasPrefix(p, "/v1/responses"):
+		return "/v1/responses"
+	case strings.HasPrefix(p, "/v1/messages"):
+		return "/v1/messages"
+	case strings.HasPrefix(p, "/v1/models"), strings.HasPrefix(p, "/api/v1/models"):
+		return "/v1/models"
+	case strings.HasPrefix(p, "/v1beta/"):
+		return "/v1beta/*"
+	default:
+		return "/<redacted-path>"
+	}
+}
+
+func (s *Server) logEvent(p *config.Policy, rt routeInfo, mode, action string, status int, rules, cats map[string]int, mm []string, reason string, start time.Time) {
+	if s.auditor == nil {
+		return
+	}
+	safeHarness := rt.harness
+	switch safeHarness {
+	case "goose", "hermes", "amuse", "muse", "generic":
+	default:
+		safeHarness = "<custom>"
+	}
+	safeWorkflow := rt.workflow
+	if _, ok := p.Workflows[safeWorkflow]; !ok {
+		safeWorkflow = "<unknown>"
+	}
+	safeProvider := rt.provider
+	if _, ok := p.Upstreams[safeProvider]; !ok {
+		safeProvider = "<unknown>"
+	}
+	s.auditor.Log(audit.Event{
+		Harness:       safeHarness,
+		Workflow:      safeWorkflow,
+		Mode:          mode,
+		Provider:      safeProvider,
+		Path:          sanitizeAuditPath(rt.upstreamPath),
+		Action:        action,
+		StatusCode:    status,
+		RuleCounts:    rules,
+		CategoryCount: cats,
+		Multimodal:    mm,
+		Reason:        reason,
+		LatencyMS:     time.Since(start).Milliseconds(),
+	})
+}
+
+var allowedOutboundHeaders = map[string]bool{
+	"authorization":       true,
+	"x-api-key":           true,
+	"x-goog-api-key":      true,
+	"anthropic-version":   true,
+	"anthropic-beta":      true,
+	"openai-beta":         true,
+	"openai-organization": true,
+	"openai-project":      true,
+	"http-referer":        true,
+	"x-title":             true,
+	"x-opencode-session":  true,
+	"content-type":        true,
+	"accept":              true,
+	"user-agent":          true,
+}
+
+func copyAllowedHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		if !allowedOutboundHeaders[strings.ToLower(k)] {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func buildTargetURLStruct(base, subPath, rawQuery string) (*url.URL, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	basePath := strings.TrimRight(u.Path, "/")
+	if !strings.HasPrefix(subPath, "/") {
+		subPath = "/" + subPath
+	}
+	u.Path = basePath + subPath
+	u.RawPath = ""
+	u.RawQuery = rawQuery
+	u.Fragment = ""
+	return u, nil
+}
+
+func rewriteModelField(raw []byte, newModel string) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, false
+	}
+	if _, ok := m["model"]; !ok {
+		return nil, false
+	}
+	m["model"] = newModel
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil, false
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+}
+
+func applyCloudOverrides(raw []byte, provider, upstreamPath, modelOverride, effort string) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return nil, false
+	}
+	changed := false
+	if modelOverride != "" {
+		if _, hasModel := m["model"]; hasModel {
+			m["model"] = modelOverride
+			changed = true
+		}
+	}
+	if effort != "" {
+		switch provider {
+		case "openai", "openrouter", "opencode", "meta":
+			if strings.HasPrefix(upstreamPath, "/v1/responses") {
+				if rObj, ok := m["reasoning"].(map[string]any); ok {
+					rObj["effort"] = effort
+				} else {
+					m["reasoning"] = map[string]any{"effort": effort}
+				}
+				changed = true
+			} else if strings.Contains(upstreamPath, "/chat/completions") {
+				m["reasoning_effort"] = effort
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil, false
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+}
+
+func writeGateError(w http.ResponseWriter, provider string, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Airlock-Blocked", "true")
+	w.WriteHeader(status)
+
+	var body any
+	switch provider {
+	case "anthropic":
+		body = map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    code,
+				"message": msg,
+			},
+		}
+	case "gemini":
+		body = map[string]any{
+			"error": map[string]any{
+				"code":    status,
+				"status":  "PERMISSION_DENIED",
+				"message": msg,
+			},
+		}
+	default:
+		body = map[string]any{
+			"error": map[string]any{
+				"type":    "airlock_policy_error",
+				"code":    code,
+				"message": msg,
+			},
+		}
+	}
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func toSet(items []string) map[string]bool {
+	m := make(map[string]bool, len(items))
+	for _, s := range items {
+		m[s] = true
+	}
+	return m
+}
+
+func tallyFindings(findings []detector.Finding) (map[string]int, map[string]int) {
+	rules := map[string]int{}
+	cats := map[string]int{}
+	for _, f := range findings {
+		rules[f.RuleID]++
+		cats[f.Category]++
+	}
+	return rules, cats
+}
+
+func sortedKeys(m map[string]int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+// CheckLocalHealth probes the configured loopback local backend and verifies DefaultModel if set.
+func CheckLocalHealth(baseURL, expectedModel string) (bool, error) {
+	c := &http.Client{Timeout: 2 * time.Second}
+	resp, err := c.Get(strings.TrimRight(baseURL, "/") + "/v1/models")
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return false, errors.New(resp.Status)
+	}
+	if expectedModel == "" {
+		return true, nil
+	}
+	var body struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false, nil
+	}
+	for _, m := range body.Data {
+		if m.ID == expectedModel {
+			return true, nil
+		}
+	}
+	return false, nil
+}

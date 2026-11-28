@@ -1,0 +1,17 @@
+# Binaries & build artifacts
+/airlock
+*.exe
+*.out
+*.test
+
+# Local private config / state / tokens / maps
+policy.local.json
+*.token
+*.jsonl
+*.map.json
+.DS_Store
+
+AGENTS.md
+plan.md
+research.md
+scratchpad.md

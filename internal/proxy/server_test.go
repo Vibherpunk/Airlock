@@ -1,0 +1,544 @@
+package proxy
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Vibherpunk/airlock/internal/audit"
+	"github.com/Vibherpunk/airlock/internal/config"
+)
+
+func newTestServer(t *testing.T, cloudURL, localURL string, auditPath string) *Server {
+	t.Helper()
+	p := config.DefaultPolicy()
+	p.AuditLogPath = auditPath
+	p.Local.BaseURL = localURL
+	p.Local.DefaultModel = "local-qwen-27b"
+	p.Upstreams["openai"] = cloudURL
+	p.Upstreams["openrouter"] = cloudURL
+	p.Upstreams["anthropic"] = cloudURL
+	p.Upstreams["gemini"] = cloudURL
+	p.Upstreams["local"] = localURL
+	p.CustomEntities = []config.CustomEntity{
+		{Value: "Acme Holdings LLC", Category: "entity", Action: "redact"},
+	}
+	var auditor *audit.Logger
+	if auditPath != "" {
+		var err error
+		auditor, err = audit.NewLogger(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv, err := NewServer(p, auditor)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
+	cloudHits := 0
+	var lastCloudBody string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		b, _ := io.ReadAll(r.Body)
+		lastCloudBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer cloud.Close()
+
+	srv := newTestServer(t, cloud.URL, "http://127.0.0.1:1", "")
+
+	blockedPayloads := []struct {
+		name string
+		body string
+	}{
+		{"stripe_key", `{"model":"gpt-5","messages":[{"role":"user","content":"STRIPE_KEY=` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}]}`},
+		{"ssn", `{"model":"gpt-5","messages":[{"role":"user","content":"My SSN is 412-34-5678"}]}`},
+		{"phi_mrn", `{"model":"gpt-5","messages":[{"role":"user","content":"Patient MRN: 99482104 diagnosis ICD-10 E11.9"}]}`},
+		{"multimodal", `{"model":"gpt-5","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`},
+		{"duplicate_keys", `{"model":"gpt-5","messages":[{"role":"user","content":"` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}],"messages":[{"role":"user","content":"ok"}]}`},
+	}
+
+	for _, tc := range blockedPayloads {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: expected 403/400, got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if cloudHits != 0 {
+		t.Fatalf("CRITICAL: cloud upstream was hit %d times on blocked requests!", cloudHits)
+	}
+
+	// Payment cards are REDACTED (not hard-blocked) on the coding workflow since
+	// 2026-11-23: the request forwards, but the raw number must never reach upstream.
+	cardReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Card 4532-0151-1283-0366"}]}`))
+	cardReq.Header.Set("Content-Type", "application/json")
+	cardRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cardRec, cardReq)
+	if cardRec.Code != http.StatusOK {
+		t.Fatalf("card_luhn: expected 200 (redact + forward), got %d (body=%s)", cardRec.Code, cardRec.Body.String())
+	}
+	if cloudHits != 1 {
+		t.Fatalf("card_luhn: expected exactly 1 upstream hit, got %d", cloudHits)
+	}
+	if strings.Contains(lastCloudBody, "4532") || strings.Contains(lastCloudBody, "0366") {
+		t.Fatalf("CRITICAL: raw card number reached upstream: %s", lastCloudBody)
+	}
+
+	// Credential assignments (DB_PASSWORD=...) are REDACTED, not hard-blocked,
+	// since 2026-11-23: forwards, but the raw value must never reach upstream.
+	dbReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"DB_PASSWORD=SuperSecretPassword123!"}]}`))
+	dbReq.Header.Set("Content-Type", "application/json")
+	dbRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dbRec, dbReq)
+	if dbRec.Code != http.StatusOK {
+		t.Fatalf("db_password: expected 200 (redact + forward), got %d (body=%s)", dbRec.Code, dbRec.Body.String())
+	}
+	if cloudHits != 2 {
+		t.Fatalf("db_password: expected 2 upstream hits total, got %d", cloudHits)
+	}
+	if strings.Contains(lastCloudBody, "SuperSecretPassword123!") {
+		t.Fatalf("CRITICAL: raw password reached upstream: %s", lastCloudBody)
+	}
+}
+
+func TestAdversarialURLPathQueryHeaderAndRedirectAttacks(t *testing.T) {
+	cloudHits := 0
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		w.WriteHeader(200)
+	}))
+	defer cloud.Close()
+
+	// Malicious local server attempting 307 redirect to cloud!
+	evilLocal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, cloud.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	defer evilLocal.Close()
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	srv := newTestServer(t, cloud.URL, evilLocal.URL, auditPath)
+
+	// 1. Secret in URL path segment MUST block AND NEVER leak into audit.jsonl!
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/models/sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7", nil)
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on URL path secret, got %d", rec1.Code)
+	}
+
+	// 2. Malformed %ZZ query param MUST fail closed with 400!
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions?leak=412-34-5678%ZZ", strings.NewReader(`{"model":"gpt-5"}`))
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed %%ZZ query, got %d", rec2.Code)
+	}
+
+	// 3. Semicolon query bypass MUST fail closed with 400!
+	req3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions?a=1;k=sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7", strings.NewReader(`{"model":"gpt-5"}`))
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on semicolon query, got %d", rec3.Code)
+	}
+
+	// 4. Double-slash workflow downgrade MUST fail closed with 400!
+	req4 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440//w/health/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	rec4 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on double-slash path, got %d", rec4.Code)
+	}
+
+	// 5. Secret in X-Title outbound header MUST block with 403!
+	req5 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
+	req5.Header.Set("X-Title", "Project SSN 412-34-5678")
+	rec5 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on sensitive outbound header, got %d", rec5.Code)
+	}
+
+	// 6. local_only 307 redirect MUST NOT be followed to cloud!
+	req6 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/health/openrouter/api/v1/chat/completions",
+		strings.NewReader(`{"model":"x","messages":[{"role":"user","content":"Patient MRN: 99482104"}]}`))
+	rec6 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec6, req6)
+	if rec6.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected raw 307 (not followed), got %d", rec6.Code)
+	}
+
+	// 7. /v1/responses on local_only MUST cleanly return 403 (not 404 from oMLX)
+	req7 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/finance/openai/v1/responses",
+		strings.NewReader(`{"model":"gpt-5","input":"Balance sheet"}`))
+	rec7 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec7, req7)
+	if rec7.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on /v1/responses in local_only, got %d", rec7.Code)
+	}
+
+	if cloudHits != 0 {
+		t.Fatalf("CRITICAL: cloud was hit %d times during adversarial attacks!", cloudHits)
+	}
+
+	// Verify ZERO secrets leaked into audit.jsonl!
+	auditBytes, _ := os.ReadFile(auditPath)
+	if strings.Contains(string(auditBytes), "sk_live_") || strings.Contains(string(auditBytes), "412-34-5678") {
+		t.Fatalf("CRITICAL: raw secret/SSN leaked into audit.jsonl:\n%s", string(auditBytes))
+	}
+}
+
+func TestGzipDecompressedAndMultiEncodingFailClosed(t *testing.T) {
+	cloudHits := 0
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		w.WriteHeader(200)
+	}))
+	defer cloud.Close()
+
+	srv := newTestServer(t, cloud.URL, "http://127.0.0.1:1", "")
+
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(`{"model":"gpt-5","messages":[{"role":"user","content":"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}]}`))
+	_ = zw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/hermes/w/coding/openai/v1/chat/completions", &gz)
+	req.Header.Set("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected gzipped secret blocked 403, got %d", rec.Code)
+	}
+
+	// Multi-header Content-Encoding MUST fail closed with 415!
+	reqMulti := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/hermes/w/coding/openai/v1/chat/completions", strings.NewReader("opaque"))
+	reqMulti.Header.Add("Content-Encoding", "gzip")
+	reqMulti.Header.Add("Content-Encoding", "br")
+	recMulti := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMulti, reqMulti)
+	if recMulti.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected multi Content-Encoding fail closed 415, got %d", recMulti.Code)
+	}
+	if cloudHits != 0 {
+		t.Fatalf("cloud hit %d times", cloudHits)
+	}
+}
+
+func TestLocalOnlyDivertsToLocalAndFailsClosedWhenDown(t *testing.T) {
+	cloudHits := 0
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		w.WriteHeader(200)
+	}))
+	defer cloud.Close()
+
+	var localSawAuth, localSawModel string
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localSawAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		localSawModel, _ = m["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"local-1","choices":[{"message":{"content":"ok"}}]}`))
+	}))
+
+	srv := newTestServer(t, cloud.URL, local.URL, "")
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/health/openrouter/api/v1/chat/completions",
+		strings.NewReader(`{"model":"anthropic/claude-opus","messages":[{"role":"user","content":"Patient MRN: 99482104 A1C 6.8"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-or-v1-cloud-secret-header")
+	req.Header.Set("X-Airlock-Workflow", "coding") // MUST NOT downgrade /w/health!
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from local backend, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cloudHits != 0 || localSawAuth != "" || localSawModel != "local-qwen-27b" {
+		t.Fatalf("local diversion invariant failed: cloudHits=%d auth=%q model=%q", cloudHits, localSawAuth, localSawModel)
+	}
+
+	local.Close()
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/finance/openrouter/api/v1/chat/completions",
+		strings.NewReader(`{"model":"anthropic/claude-opus","messages":[{"role":"user","content":"Balance sheet Q4"}]}`))
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable || cloudHits != 0 {
+		t.Fatalf("expected 503 fail-closed when local down, got %d (cloudHits=%d)", rec2.Code, cloudHits)
+	}
+}
+
+func TestDNSRebindingEmptyHostAndOriginBlocked(t *testing.T) {
+	srv := newTestServer(t, "https://api.openai.com", "http://127.0.0.1:1", "")
+
+	for _, host := range []string{"evil.attacker.com:8440", ""} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/health", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected Host=%q rejected 403, got %d", host, rec.Code)
+		}
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/health", nil)
+	req2.Header.Set("Origin", "https://evil.com")
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("expected Origin rejected 403, got %d", rec2.Code)
+	}
+}
+
+func TestEndToEndRedactionAndSSERehydration(t *testing.T) {
+	var cloudReceived string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		cloudReceived = string(b)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Draft for AIR\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"created\":1,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LOCK_ENT_01 done\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer cloud.Close()
+
+	srv := newTestServer(t, cloud.URL, "http://127.0.0.1:1", "")
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/amuse/w/coding/openai/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"Write memo for Acme Holdings LLC"}]}`))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(cloudReceived, "Acme Holdings LLC") || !strings.Contains(cloudReceived, "AIRLOCK_ENT_01") {
+		t.Fatalf("redaction mismatch: %s", cloudReceived)
+	}
+	if !strings.Contains(rec.Body.String(), "Acme Holdings LLC") {
+		t.Fatalf("SSE stream did not rehydrate: %s", rec.Body.String())
+	}
+}
+
+func extractTestCSRF(t *testing.T, html string) string {
+	t.Helper()
+	const marker = `const CSRF = "`
+	i := strings.Index(html, marker)
+	if i < 0 {
+		t.Fatalf("CSRF token marker not found in /ui HTML")
+	}
+	rest := html[i+len(marker):]
+	end := strings.Index(rest, `"`)
+	if end <= 0 {
+		t.Fatalf("CSRF token terminator not found")
+	}
+	return rest[:end]
+}
+
+func TestUIAndCSRFProtection(t *testing.T) {
+	srv := newTestServer(t, "https://api.openai.com", "http://127.0.0.1:1", "")
+
+	// 1. GET /ui returns HTML with embedded CSRF token and clickjacking protection.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /ui expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options: DENY, got %q", rec.Header().Get("X-Frame-Options"))
+	}
+	csrf := extractTestCSRF(t, rec.Body.String())
+	if len(csrf) != 64 {
+		t.Fatalf("expected 64-hex CSRF token, got len=%d", len(csrf))
+	}
+
+	// 2. DNS rebinding Host rejected on /ui.
+	badHost := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui", nil)
+	badHost.Host = "evil.example.com:8440"
+	recBadHost := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBadHost, badHost)
+	if recBadHost.Code != http.StatusForbidden {
+		t.Fatalf("expected evil Host rejected 403 on /ui, got %d", recBadHost.Code)
+	}
+
+	// 3. Cross-site Sec-Fetch-Site rejected on /ui.
+	xsite := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui", nil)
+	xsite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recXsite := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recXsite, xsite)
+	if recXsite.Code != http.StatusForbidden {
+		t.Fatalf("expected cross-site rejected 403, got %d", recXsite.Code)
+	}
+
+	// 4. Missing / bad CSRF rejected on /ui/api/update.
+	for _, tok := range []string{"", "deadbeef"} {
+		upd := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/ui/api/update", strings.NewReader(`{"enabled":false}`))
+		if tok != "" {
+			upd.Header.Set("X-Airlock-CSRF", tok)
+		}
+		recUpd := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recUpd, upd)
+		if recUpd.Code != http.StatusForbidden {
+			t.Fatalf("expected missing/bad CSRF (%q) rejected 403, got %d", tok, recUpd.Code)
+		}
+	}
+
+	// 5. Cross-origin Origin rejected even with valid CSRF.
+	badOrig := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/ui/api/update", strings.NewReader(`{"enabled":false}`))
+	badOrig.Header.Set("X-Airlock-CSRF", csrf)
+	badOrig.Header.Set("Origin", "https://evil.example.com")
+	recOrig := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOrig, badOrig)
+	if recOrig.Code != http.StatusForbidden {
+		t.Fatalf("expected evil Origin rejected 403, got %d", recOrig.Code)
+	}
+
+	// 6. Valid CSRF + same-origin GET /ui/api/state succeeds.
+	stReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui/api/state", nil)
+	stReq.Header.Set("X-Airlock-CSRF", csrf)
+	stReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	recSt := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recSt, stReq)
+	if recSt.Code != http.StatusOK {
+		t.Fatalf("GET /ui/api/state expected 200, got %d: %s", recSt.Code, recSt.Body.String())
+	}
+	var state map[string]any
+	if err := json.Unmarshal(recSt.Body.Bytes(), &state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if en, _ := state["enabled"].(bool); !en {
+		t.Fatalf("expected enabled=true initially, got %v", state["enabled"])
+	}
+}
+
+func TestGateTogglePassthroughAndProviderDisable(t *testing.T) {
+	cloudHits := 0
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer cloud.Close()
+
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	p := config.DefaultPolicy()
+	p.Local.BaseURL = "http://127.0.0.1:1"
+	p.Upstreams["openai"] = cloud.URL
+	srv, err := NewServerWithPath(p, policyPath, nil)
+	if err != nil {
+		t.Fatalf("NewServerWithPath: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	// Fetch CSRF token.
+	uiRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui", nil))
+	csrf := extractTestCSRF(t, uiRec.Body.String())
+
+	secretBody := `{"model":"gpt-5","messages":[{"role":"user","content":"STRIPE_KEY=` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}]}`
+
+	// 1. Enforcing: blocked with 403.
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(secretBody)))
+	if rec1.Code != http.StatusForbidden || cloudHits != 0 {
+		t.Fatalf("expected 403 while enforcing, got %d (cloudHits=%d)", rec1.Code, cloudHits)
+	}
+
+	// 2. Pause Airlock via UI API -> persisted to policy.json.
+	pauseReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/ui/api/update", strings.NewReader(`{"enabled":false}`))
+	pauseReq.Header.Set("X-Airlock-CSRF", csrf)
+	pauseRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(pauseRec, pauseReq)
+	if pauseRec.Code != http.StatusOK {
+		t.Fatalf("pause update expected 200, got %d: %s", pauseRec.Code, pauseRec.Body.String())
+	}
+	if _, err := os.Stat(policyPath); err != nil {
+		t.Fatalf("expected persisted policy.json at %s: %v", policyPath, err)
+	}
+
+	// 3. While paused, same request passes through to cloud.
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(secretBody)))
+	if rec2.Code != http.StatusOK || cloudHits != 1 {
+		t.Fatalf("expected 200 passthrough while paused, got %d (cloudHits=%d)", rec2.Code, cloudHits)
+	}
+
+	// 4. Re-enable Airlock AND disable openai provider.
+	enReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/ui/api/update", strings.NewReader(`{"enabled":true,"disabled_providers":["openai"]}`))
+	enReq.Header.Set("X-Airlock-CSRF", csrf)
+	enRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(enRec, enReq)
+	if enRec.Code != http.StatusOK {
+		t.Fatalf("re-enable update expected 200, got %d: %s", enRec.Code, enRec.Body.String())
+	}
+
+	// 5. Even a clean request to disabled provider returns 403 airlock_provider_disabled.
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)))
+	if rec3.Code != http.StatusForbidden || !strings.Contains(rec3.Body.String(), "airlock_provider_disabled") || cloudHits != 1 {
+		t.Fatalf("expected 403 airlock_provider_disabled, got %d body=%s cloudHits=%d", rec3.Code, rec3.Body.String(), cloudHits)
+	}
+}
+
+func TestCloudModelAndReasoningEffortOverrides(t *testing.T) {
+	var lastBody map[string]any
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(b, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer cloud.Close()
+
+	srv := newTestServer(t, cloud.URL, "http://127.0.0.1:1", "")
+	uiRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(uiRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8440/ui", nil))
+	csrf := extractTestCSRF(t, uiRec.Body.String())
+
+	upd := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/ui/api/update", strings.NewReader(`{"cloud_model_override":"deepseek-v4-pro","reasoning_effort":"high"}`))
+	upd.Header.Set("X-Airlock-CSRF", csrf)
+	updRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(updRec, upd)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update expected 200, got %d: %s", updRec.Code, updRec.Body.String())
+	}
+
+	// Chat completions receives model override + reasoning_effort.
+	rec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("chat completions expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if lastBody["model"] != "deepseek-v4-pro" || lastBody["reasoning_effort"] != "high" {
+		t.Fatalf("unexpected chat completions overrides: %+v", lastBody)
+	}
+
+	// Responses API receives model override + reasoning.effort.
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/amuse/w/coding/openai/v1/responses", strings.NewReader(`{"model":"gpt-5","input":"hello"}`)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("responses expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	reasoningObj, _ := lastBody["reasoning"].(map[string]any)
+	if lastBody["model"] != "deepseek-v4-pro" || reasoningObj["effort"] != "high" {
+		t.Fatalf("unexpected responses overrides: %+v", lastBody)
+	}
+}

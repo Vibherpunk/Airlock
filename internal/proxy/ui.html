@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airlock Control</title>
+<style>
+  :root {
+    --bg: #111214;
+    --surface: #181a1e;
+    --surface-2: #202329;
+    --border: rgba(255,255,255,0.08);
+    --border-strong: rgba(255,255,255,0.14);
+    --text: #f3f4f6;
+    --muted: #9ca3af;
+    --dim: #6b7280;
+    --green: #22c55e;
+    --green-bg: rgba(34,197,94,0.12);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245,158,11,0.14);
+    --red: #ef4444;
+    --red-bg: rgba(239,68,68,0.14);
+    --accent: #e5e7eb;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    padding: 28px 24px 48px;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 24px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--green);
+    flex-shrink: 0;
+  }
+  .dot.paused { background: var(--amber); }
+  h1 { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+  .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+
+  .gate-toggle {
+    display: flex; align-items: center; gap: 12px;
+  }
+  .status-pill {
+    font-size: 12px; font-weight: 500;
+    padding: 4px 10px; border-radius: 6px;
+    font-family: var(--mono);
+  }
+  .status-pill.on { background: var(--green-bg); color: var(--green); }
+  .status-pill.off { background: var(--amber-bg); color: var(--amber); }
+
+  .switch {
+    position: relative; width: 46px; height: 26px; cursor: pointer;
+    background: #374151; border-radius: 13px; border: 1px solid var(--border-strong);
+    transition: background 140ms ease;
+  }
+  .switch.on { background: #16a34a; border-color: #22c55e; }
+  .switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 20px; height: 20px; border-radius: 50%;
+    background: #fff; transition: transform 140ms ease;
+  }
+  .switch.on::after { transform: translateX(20px); }
+
+  .banner {
+    display: none;
+    padding: 12px 16px; border-radius: 8px;
+    background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.35);
+    color: #fde68a; font-size: 13px; margin-bottom: 20px;
+  }
+  .banner.show { display: block; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px;
+  }
+  .card.full { grid-column: 1 / -1; }
+  .card-head {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  h2 { font-size: 14px; font-weight: 600; color: var(--text); }
+  .hint { font-size: 12px; color: var(--muted); }
+
+  .field { margin-bottom: 14px; }
+  .field:last-child { margin-bottom: 0; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  select, input[type="text"] {
+    width: 100%;
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: var(--mono);
+    outline: none;
+  }
+  select:focus, input[type="text"]:focus { border-color: #9ca3af; }
+
+  .seg {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .seg button {
+    background: transparent;
+    color: var(--muted);
+    border: 0;
+    border-radius: 5px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .seg button.active {
+    background: var(--accent);
+    color: #111214;
+  }
+
+  .prov-list { display: flex; flex-direction: column; gap: 8px; }
+  .prov-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+  }
+  .prov-name { font-family: var(--mono); font-size: 13px; font-weight: 500; }
+  .prov-url { font-family: var(--mono); font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .mini-switch {
+    position: relative; width: 38px; height: 22px; cursor: pointer;
+    background: #374151; border-radius: 11px; border: 1px solid var(--border-strong);
+    flex-shrink: 0;
+  }
+  .mini-switch.on { background: #16a34a; border-color: #22c55e; }
+  .mini-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #fff; transition: transform 120ms ease;
+  }
+  .mini-switch.on::after { transform: translateX(16px); }
+
+  .wf-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+  }
+  .wf-item {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px 12px;
+  }
+  .wf-name { font-family: var(--mono); font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+
+  .actions {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-top: 16px; padding-top: 16px;
+    border-top: 1px solid var(--border);
+  }
+  .btn {
+    background: var(--accent); color: #111214;
+    border: 0; border-radius: 7px;
+    padding: 8px 16px; font-size: 13px; font-weight: 600;
+    cursor: pointer;
+  }
+  .btn.secondary {
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border-strong); font-weight: 500;
+  }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .toast { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .toast.ok { color: var(--green); }
+  .toast.err { color: var(--red); }
+
+  table {
+    width: 100%; border-collapse: collapse;
+    font-family: var(--mono); font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    text-align: left; padding: 7px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 500; font-family: var(--sans); font-size: 12px; }
+  .tag {
+    display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px;
+  }
+  .tag.block { background: var(--red-bg); color: var(--red); }
+  .tag.local_route { background: var(--green-bg); color: var(--green); }
+  .tag.allow, .tag.redact_forward { background: rgba(255,255,255,0.08); color: var(--text); }
+  .tag.passthrough { background: var(--amber-bg); color: var(--amber); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span id="statusDot" class="dot"></span>
+      <div>
+        <h1>Airlock</h1>
+        <div class="sub" id="listenSub">127.0.0.1:8440</div>
+      </div>
+    </div>
+    <div class="gate-toggle">
+      <span id="gatePill" class="status-pill on">Enforcing</span>
+      <button id="gateSwitch" class="switch on" type="button" aria-label="Toggle Airlock gate"></button>
+    </div>
+  </header>
+
+  <div id="pauseBanner" class="banner">
+    Airlock is paused in passthrough mode. Outbound prompts are not inspected or blocked until you switch it back on.
+  </div>
+
+  <div class="grid">
+    <!-- Providers -->
+    <div class="card">
+      <div class="card-head">
+        <h2>Providers</h2>
+        <span class="hint">Disable to block at 403</span>
+      </div>
+      <div id="providerList" class="prov-list"></div>
+    </div>
+
+    <!-- Models & Effort -->
+    <div class="card">
+      <div class="card-head">
+        <h2>Models and effort</h2>
+        <span class="hint" id="omlxStatus">oMLX checking...</span>
+      </div>
+
+      <div class="field">
+        <label for="localModel">Local model (oMLX loopback)</label>
+        <select id="localModel"></select>
+      </div>
+
+      <div class="field">
+        <label for="cloudModel">Cloud model override (blank = harness chooses)</label>
+        <input id="cloudModel" type="text" list="cloudModelPresets" placeholder="Passthrough (harness default)">
+        <datalist id="cloudModelPresets">
+          <option value="deepseek-v4-pro">
+          <option value="deepseek-v4-flash">
+          <option value="deepseek/deepseek-v4-pro">
+          <option value="claude-sonnet-5-5">
+          <option value="claude-opus-5-5">
+          <option value="gemini-4-argon">
+          <option value="gpt-5">
+        </datalist>
+      </div>
+
+      <div class="field">
+        <label>Cloud reasoning effort override</label>
+        <div class="seg" id="effortSeg">
+          <button type="button" data-val="">Auto</button>
+          <button type="button" data-val="low">Low</button>
+          <button type="button" data-val="medium">Med</button>
+          <button type="button" data-val="high">High</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Local oMLX thinking budget (tokens)</label>
+        <div class="seg" id="budgetSeg">
+          <button type="button" data-val="512">512</button>
+          <button type="button" data-val="1024">1024</button>
+          <button type="button" data-val="2048">2048</button>
+          <button type="button" data-val="4096">4096</button>
+          <button type="button" data-val="0">Off</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Workflows -->
+    <div class="card full">
+      <div class="card-head">
+        <h2>Workflows</h2>
+        <span class="hint">Default workflow: <code id="defWf">coding</code></span>
+      </div>
+      <div id="wfGrid" class="wf-grid"></div>
+      <div class="actions">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="saveBtn" class="btn" type="button">Save changes</button>
+          <button id="restartOmlxBtn" class="btn secondary" type="button">Apply &amp; restart oMLX</button>
+        </div>
+        <span id="toast" class="toast"></span>
+      </div>
+    </div>
+
+    <!-- Recent audit activity -->
+    <div class="card full">
+      <div class="card-head">
+        <h2>Recent activity</h2>
+        <span class="hint" id="auditMeta">Metadata only</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Harness</th>
+            <th>Workflow</th>
+            <th>Provider</th>
+            <th>Action</th>
+            <th>Status</th>
+            <th>Latency</th>
+          </tr>
+        </thead>
+        <tbody id="auditBody">
+          <tr><td colspan="7" style="color:var(--dim);">No events yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const CSRF = "__AIRLOCK_CSRF__";
+let state = null;
+let selectedEffort = "";
+let selectedBudget = 2048;
+let disabledProviders = new Set();
+let workflowModes = {};
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "X-Airlock-CSRF": CSRF }, opts.headers || {});
+  if (opts.body) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error?.message || data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function setToast(msg, cls = "") {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast " + cls;
+}
+
+function renderGate(enabled) {
+  const sw = document.getElementById("gateSwitch");
+  const pill = document.getElementById("gatePill");
+  const dot = document.getElementById("statusDot");
+  const banner = document.getElementById("pauseBanner");
+  sw.classList.toggle("on", enabled);
+  pill.className = "status-pill " + (enabled ? "on" : "off");
+  pill.textContent = enabled ? "Enforcing" : "Paused";
+  dot.classList.toggle("paused", !enabled);
+  banner.classList.toggle("show", !enabled);
+}
+
+function renderSeg(containerId, activeVal) {
+  document.querySelectorAll("#" + containerId + " button").forEach(b => {
+    b.classList.toggle("active", b.dataset.val === String(activeVal));
+  });
+}
+
+function renderProviders(upstreams) {
+  const box = document.getElementById("providerList");
+  box.innerHTML = "";
+  Object.keys(upstreams).sort().forEach(name => {
+    const on = !disabledProviders.has(name);
+    const row = document.createElement("div");
+    row.className = "prov-row";
+    row.innerHTML = `<div><div class="prov-name">${name}</div><div class="prov-url">${upstreams[name]}</div></div>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mini-switch" + (on ? " on" : "");
+    btn.onclick = () => {
+      if (disabledProviders.has(name)) disabledProviders.delete(name);
+      else disabledProviders.add(name);
+      btn.classList.toggle("on", !disabledProviders.has(name));
+    };
+    row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
+
+function renderWorkflows(workflows) {
+  const grid = document.getElementById("wfGrid");
+  grid.innerHTML = "";
+  Object.keys(workflows).sort().forEach(name => {
+    const cur = workflowModes[name] || workflows[name].mode;
+    const item = document.createElement("div");
+    item.className = "wf-item";
+    item.innerHTML = `<div class="wf-name">${name}</div>`;
+    const sel = document.createElement("select");
+    [["local_only", "local_only (loopback)"], ["cloud_gated", "cloud_gated (redact+block)"], ["block_only", "block_only (strict 403)"]].forEach(([v, lbl]) => {
+      const opt = document.createElement("option");
+      opt.value = v; opt.textContent = lbl;
+      if (v === cur) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.onchange = () => { workflowModes[name] = sel.value; };
+    item.appendChild(sel);
+    grid.appendChild(item);
+  });
+}
+
+function renderAudit(events) {
+  const tbody = document.getElementById("auditBody");
+  if (!events || !events.length) {
+    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--dim);">No events logged yet</td></tr>';
+    return;
+  }
+  tbody.innerHTML = events.slice().reverse().map(ev => {
+    const ts = (ev.ts || "").replace("T", " ").slice(11, 19);
+    const act = ev.action || "";
+    return `<tr>
+      <td>${ts}</td>
+      <td>${ev.harness || ""}</td>
+      <td>${ev.workflow || ""}</td>
+      <td>${ev.provider || ""}</td>
+      <td><span class="tag ${act}">${act}</span></td>
+      <td>${ev.status || ""}</td>
+      <td>${ev.latency_ms ?? 0}ms</td>
+    </tr>`;
+  }).join("");
+}
+
+async function loadState(onlyAudit = false) {
+  try {
+    const data = await api("/ui/api/state");
+    state = data;
+    renderAudit(data.recent_audit || []);
+    document.getElementById("auditMeta").textContent = `${data.active_sessions} active session(s) · metadata only`;
+    if (onlyAudit) return;
+
+    document.getElementById("listenSub").textContent = `${data.policy.listen_addr} · local ${data.policy.local.base_url}`;
+    document.getElementById("defWf").textContent = data.policy.default_workflow;
+    renderGate(data.enabled);
+
+    disabledProviders = new Set(data.policy.disabled_providers || []);
+    renderProviders(data.policy.upstreams || {});
+
+    workflowModes = {};
+    Object.entries(data.policy.workflows || {}).forEach(([k, v]) => { workflowModes[k] = v.mode; });
+    renderWorkflows(data.policy.workflows || {});
+
+    const lmSel = document.getElementById("localModel");
+    lmSel.innerHTML = "";
+    const models = data.omlx_models && data.omlx_models.length ? data.omlx_models : [data.policy.local.default_model];
+    const unique = Array.from(new Set([data.policy.local.default_model, ...models].filter(Boolean)));
+    unique.forEach(m => {
+      const opt = document.createElement("option");
+      opt.value = m; opt.textContent = m;
+      if (m === data.policy.local.default_model) opt.selected = true;
+      lmSel.appendChild(opt);
+    });
+    const nModels = (data.omlx_models || []).length;
+    document.getElementById("omlxStatus").textContent = data.omlx_up ? `oMLX online (${nModels} ${nModels === 1 ? "model" : "models"})` : "oMLX offline";
+
+    document.getElementById("cloudModel").value = data.policy.cloud_model_override || "";
+    selectedEffort = data.policy.reasoning_effort || "";
+    renderSeg("effortSeg", selectedEffort);
+
+    selectedBudget = data.omlx_thinking_enabled ? (data.omlx_thinking_tokens || 2048) : 0;
+    renderSeg("budgetSeg", selectedBudget);
+  } catch (e) {
+    setToast("Load error: " + e.message, "err");
+  }
+}
+
+document.getElementById("effortSeg").addEventListener("click", e => {
+  if (e.target.tagName !== "BUTTON") return;
+  selectedEffort = e.target.dataset.val;
+  renderSeg("effortSeg", selectedEffort);
+});
+
+document.getElementById("budgetSeg").addEventListener("click", e => {
+  if (e.target.tagName !== "BUTTON") return;
+  selectedBudget = parseInt(e.target.dataset.val, 10);
+  renderSeg("budgetSeg", selectedBudget);
+});
+
+document.getElementById("gateSwitch").addEventListener("click", async () => {
+  const next = !(state && state.enabled);
+  try {
+    await api("/ui/api/update", { method: "POST", body: JSON.stringify({ enabled: next }) });
+    state.enabled = next;
+    renderGate(next);
+    setToast(next ? "Airlock enforcing" : "Airlock paused (passthrough)", "ok");
+  } catch (e) {
+    setToast(e.message, "err");
+  }
+});
+
+function buildUpdatePayload() {
+  return {
+    enabled: state ? state.enabled : true,
+    disabled_providers: Array.from(disabledProviders).sort(),
+    local_default_model: document.getElementById("localModel").value,
+    cloud_model_override: document.getElementById("cloudModel").value.trim(),
+    reasoning_effort: selectedEffort,
+    workflow_modes: workflowModes,
+    omlx_thinking_enabled: selectedBudget > 0,
+    omlx_thinking_tokens: selectedBudget > 0 ? selectedBudget : 2048,
+  };
+}
+
+document.getElementById("saveBtn").addEventListener("click", async () => {
+  try {
+    const res = await api("/ui/api/update", { method: "POST", body: JSON.stringify(buildUpdatePayload()) });
+    setToast(res.omlx_changed ? "Saved (click Apply & restart oMLX for new thinking budget)" : "Saved and active", "ok");
+    await loadState(false);
+  } catch (e) {
+    setToast(e.message, "err");
+  }
+});
+
+document.getElementById("restartOmlxBtn").addEventListener("click", async () => {
+  const btn = document.getElementById("restartOmlxBtn");
+  btn.disabled = true;
+  setToast("Saving and restarting oMLX...", "");
+  try {
+    await api("/ui/api/update", { method: "POST", body: JSON.stringify(buildUpdatePayload()) });
+    await api("/ui/api/omlx-restart", { method: "POST", body: "{}" });
+    setToast("Saved & oMLX restarted", "ok");
+    setTimeout(() => loadState(false), 1800);
+  } catch (e) {
+    setToast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+loadState(false);
+setInterval(() => loadState(true), 5000);
+</script>
+</body>
+</html>

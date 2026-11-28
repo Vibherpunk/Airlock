@@ -18,7 +18,7 @@ func financeRules() []regexRule {
 			// Luhn-validated payment cards (supports '-', ' ', or '.' separators and non-digit prefixes).
 			id:       "finance_payment_card",
 			category: CatFinanceCard,
-			re:       regexp.MustCompile(`(?:^|[^0-9])((?:\d[ .-]?){13,19})(?:$|[^0-9])`),
+			re:       regexp.MustCompile(`(?:^|[^0-9])(\d(?:[ .-]?\d){12,18})(?:$|[^0-9])`),
 			group:    1,
 			validate: func(val, _ string) bool {
 				return ValidPaymentCard(val)

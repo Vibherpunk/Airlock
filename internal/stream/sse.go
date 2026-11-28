@@ -436,23 +436,6 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 			st.lastOpenAIModel = m
 		}
 
-		// Flush buffered OpenAI deltas BEFORE emitting a finish_reason chunk.
-		if choices, ok := obj["choices"].([]any); ok {
-			for i, ch := range choices {
-				cm, ok := ch.(map[string]any)
-				if !ok {
-					continue
-				}
-				if fr, hasFR := cm["finish_reason"]; hasFR && fr != nil {
-					cIdx := intFromAny(cm["index"], i)
-					if err := flushOpenAIChoice(cIdx); err != nil {
-						return err
-					}
-					st.sawOpenAIFinish = true
-				}
-			}
-		}
-
 		// Flush Anthropic block deltas BEFORE emitting content_block_stop / message_stop.
 		if t, ok := obj["type"].(string); ok {
 			switch t {
@@ -473,6 +456,36 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 		}
 
 		mutated := st.rehydrateEventObject(obj)
+
+		// Flush buffered OpenAI deltas AFTER pushing this event's deltas, appending any
+		// remaining tail into this event's delta (or emitting a flush chunk) before finish_reason.
+		if choices, ok := obj["choices"].([]any); ok {
+			for i, ch := range choices {
+				cm, ok := ch.(map[string]any)
+				if !ok {
+					continue
+				}
+				if fr, hasFR := cm["finish_reason"]; hasFR && fr != nil {
+					cIdx := intFromAny(cm["index"], i)
+					ckey := fmt.Sprintf("openai:content:%d", cIdx)
+					if r, exists := st.channels[ckey]; exists {
+						if delta, ok := cm["delta"].(map[string]any); ok {
+							if existing, ok := delta["content"].(string); ok && existing != "" {
+								if rem := r.Flush(); rem != "" {
+									delta["content"] = existing + rem
+									mutated = true
+								}
+							}
+						}
+					}
+					if err := flushOpenAIChoice(cIdx); err != nil {
+						return err
+					}
+					st.sawOpenAIFinish = true
+				}
+			}
+		}
+
 		if !mutated {
 			return writeBlock(ev.rawLines, payload)
 		}

@@ -562,3 +562,110 @@ func TestCloudModelAndReasoningEffortOverrides(t *testing.T) {
 		t.Fatalf("unexpected responses overrides: %+v", lastBody)
 	}
 }
+
+func TestDeterministicRoundTripSanitizationAndRehydration(t *testing.T) {
+	var cloudSaw []string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(b, &req)
+		msgs, _ := req["messages"].([]any)
+		firstMsg, _ := msgs[0].(map[string]any)
+		content, _ := firstMsg["content"].(string)
+		cloudSaw = append(cloudSaw, content)
+
+		if streamFlag, _ := req["stream"].(bool); streamFlag {
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Split the echoed content mid-token to also exercise SSE sliding-window rehydration.
+			mid := len(content) / 2
+			ev1, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": content[:mid]}}}})
+			ev2, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": content[mid:]}, "finish_reason": "stop"}}})
+			_, _ = w.Write([]byte("data: " + string(ev1) + "\n\n"))
+			_, _ = w.Write([]byte("data: " + string(ev2) + "\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		resp, _ := json.Marshal(map[string]any{
+			"choices": []any{
+				map[string]any{
+					"message": map[string]any{"role": "assistant", "content": content},
+				},
+			},
+		})
+		_, _ = w.Write(resp)
+	}))
+	defer cloud.Close()
+
+	srv := newTestServer(t, cloud.URL, "http://127.0.0.1:1", "")
+
+	cases := []struct {
+		name     string
+		workflow string
+		prompt   string
+		secrets  []string
+		stream   bool
+	}{
+		{
+			name:     "identity_ssn_json",
+			workflow: "identity",
+			prompt:   "Verify applicant SSN 412-34-5678 for Acme Holdings LLC",
+			secrets:  []string{"412-34-5678", "Acme Holdings LLC"},
+		},
+		{
+			name:     "health_mrn_icd10_json",
+			workflow: "health",
+			prompt:   "Patient MRN: 99482104 with ICD-10 E11.9",
+			secrets:  []string{"99482104", "E11.9"},
+		},
+		{
+			name:     "finance_card_and_iban_json",
+			workflow: "finance",
+			prompt:   "Card 4532-0151-1283-0366 and IBAN DE89370400440532013000",
+			secrets:  []string{"4532-0151-1283-0366", "DE89370400440532013000"},
+		},
+		{
+			name:     "accounting_pii_and_env_sse",
+			workflow: "accounting",
+			prompt:   "Email jane.real@acme.io with DB_PASSWORD=SuperSecretPassword123! and /Users/alice/.gnupg/secring.gpg",
+			secrets:  []string{"jane.real@acme.io", "SuperSecretPassword123!", "/Users/alice/.gnupg/secring.gpg"},
+			stream:   true,
+		},
+	}
+
+	for i, tc := range cases {
+		payload := map[string]any{
+			"model":    "gpt-5",
+			"stream":   tc.stream,
+			"messages": []any{map[string]any{"role": "user", "content": tc.prompt}},
+		}
+		rawBody, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/"+tc.workflow+"/openai/v1/chat/completions", bytes.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Airlock-Session", "det-proof-"+tc.workflow)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+
+		seenByCloud := cloudSaw[i]
+		for _, s := range tc.secrets {
+			if strings.Contains(seenByCloud, s) {
+				t.Fatalf("%s: raw secret %q leaked to cloud: %q", tc.name, s, seenByCloud)
+			}
+		}
+		if !strings.Contains(seenByCloud, "AIRLOCK_") {
+			t.Fatalf("%s: expected AIRLOCK_* placeholder in cloud payload, got %q", tc.name, seenByCloud)
+		}
+
+		userGot := rec.Body.String()
+		for _, s := range tc.secrets {
+			if !strings.Contains(userGot, s) {
+				t.Fatalf("%s: expected restored secret %q in user response, got %q", tc.name, s, userGot)
+			}
+		}
+		t.Logf("%s:\n  cloud_saw=%q\n  restored_ok=true", tc.name, seenByCloud)
+	}
+}

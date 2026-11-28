@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -599,10 +600,12 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 	}
 
 	outboundBody := rawBody
+	translatedResponses := false
 	if strings.HasPrefix(localPath, "/v1/responses") && len(rawBody) > 0 {
 		if translated, ok := translateResponsesToChatCompletions(rawBody); ok {
 			outboundBody = translated
 			localPath = "/v1/chat/completions"
+			translatedResponses = true
 		}
 	}
 
@@ -673,7 +676,13 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 	}
 	defer resp.Body.Close()
 
-	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, nil)
+	var finalStatus int
+	var streamErr error
+	if translatedResponses && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		finalStatus, streamErr = writeResponsesFromChat(w, resp)
+	} else {
+		finalStatus, streamErr = s.writeUpstreamResponse(p, w, resp, nil)
+	}
 	s.logEvent(p, rt, string(wf.Mode), "local_route", finalStatus, nil, nil, nil, "routed to loopback local backend", start)
 	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
 		panic(http.ErrAbortHandler)
@@ -1348,9 +1357,216 @@ func translateResponsesToChatCompletions(rawBody []byte) ([]byte, bool) {
 	if temp, ok := req["temperature"]; ok {
 		out["temperature"] = temp
 	}
+	if rawTools, ok := req["tools"].([]any); ok && len(rawTools) > 0 {
+		var chatTools []any
+		for _, rt := range rawTools {
+			tm, ok := rt.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, _ := tm["type"].(string); t == "function" {
+				if _, hasFn := tm["function"]; hasFn {
+					chatTools = append(chatTools, tm)
+				} else if name, _ := tm["name"].(string); name != "" {
+					chatTools = append(chatTools, map[string]any{
+						"type": "function",
+						"function": map[string]any{
+							"name":        name,
+							"description": tm["description"],
+							"parameters":  tm["parameters"],
+						},
+					})
+				}
+			}
+		}
+		if len(chatTools) > 0 {
+			out["tools"] = chatTools
+		}
+	}
+	if tc, ok := req["tool_choice"]; ok {
+		out["tool_choice"] = tc
+	}
 	b, err := json.Marshal(out)
 	if err != nil {
 		return nil, false
 	}
 	return b, true
+}
+
+func buildResponsesObject(text string, toolCalls []map[string]any, inTok, outTok int) map[string]any {
+	var output []any
+	if text != "" || len(toolCalls) == 0 {
+		output = append(output, map[string]any{
+			"type": "message",
+			"role": "assistant",
+			"content": []any{
+				map[string]any{"type": "output_text", "text": text},
+			},
+		})
+	}
+	for _, tc := range toolCalls {
+		fn, _ := tc["function"].(map[string]any)
+		output = append(output, map[string]any{
+			"type":      "function_call",
+			"call_id":   tc["id"],
+			"name":      fn["name"],
+			"arguments": fn["arguments"],
+		})
+	}
+	return map[string]any{
+		"id":     "resp_airlock",
+		"object": "response",
+		"status": "completed",
+		"output": output,
+		"usage": map[string]any{
+			"input_tokens":  inTok,
+			"output_tokens": outTok,
+		},
+	}
+}
+
+func writeResponsesFromChat(w http.ResponseWriter, resp *http.Response) (int, error) {
+	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if hopByHopHeaders[lk] || lk == "content-length" {
+			continue
+		}
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(resp.StatusCode)
+		flusher, _ := w.(http.Flusher)
+
+		br := bufio.NewReaderSize(resp.Body, 64*1024)
+		var fullText strings.Builder
+		toolMap := make(map[int]map[string]any)
+		var toolOrder []int
+		var inTok, outTok int
+
+		for {
+			line, err := br.ReadString('\n')
+			trimmed := strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(trimmed, "data: ") {
+				payload := strings.TrimPrefix(trimmed, "data: ")
+				if payload != "[DONE]" {
+					var chunk map[string]any
+					if jerr := json.Unmarshal([]byte(payload), &chunk); jerr == nil {
+						if u, ok := chunk["usage"].(map[string]any); ok {
+							if v, ok := u["prompt_tokens"].(float64); ok {
+								inTok = int(v)
+							}
+							if v, ok := u["completion_tokens"].(float64); ok {
+								outTok = int(v)
+							}
+						}
+						if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
+							if ch, ok := choices[0].(map[string]any); ok {
+								if delta, ok := ch["delta"].(map[string]any); ok {
+									if txt, ok := delta["content"].(string); ok && txt != "" {
+										fullText.WriteString(txt)
+										ev, _ := json.Marshal(map[string]any{
+											"type":  "response.output_text.delta",
+											"delta": txt,
+										})
+										_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", ev)
+										if flusher != nil {
+											flusher.Flush()
+										}
+									}
+									if tcs, ok := delta["tool_calls"].([]any); ok {
+										for _, rawTC := range tcs {
+											tc, ok := rawTC.(map[string]any)
+											if !ok {
+												continue
+											}
+											idx := 0
+											if fidx, ok := tc["index"].(float64); ok {
+												idx = int(fidx)
+											}
+											entry, exists := toolMap[idx]
+											if !exists {
+												entry = map[string]any{
+													"id":       tc["id"],
+													"function": map[string]any{"name": "", "arguments": ""},
+												}
+												toolMap[idx] = entry
+												toolOrder = append(toolOrder, idx)
+											}
+											if id, ok := tc["id"].(string); ok && id != "" {
+												entry["id"] = id
+											}
+											if fn, ok := tc["function"].(map[string]any); ok {
+												efn := entry["function"].(map[string]any)
+												if n, ok := fn["name"].(string); ok && n != "" {
+													efn["name"] = efn["name"].(string) + n
+												}
+												if a, ok := fn["arguments"].(string); ok && a != "" {
+													efn["arguments"] = efn["arguments"].(string) + a
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+
+		var toolCalls []map[string]any
+		for _, idx := range toolOrder {
+			toolCalls = append(toolCalls, toolMap[idx])
+		}
+		doneEv, _ := json.Marshal(map[string]any{
+			"type":     "response.completed",
+			"response": buildResponsesObject(fullText.String(), toolCalls, inTok, outTok),
+		})
+		_, _ = fmt.Fprintf(w, "event: response.completed\ndata: %s\n\n", doneEv)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return resp.StatusCode, nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return http.StatusBadGateway, err
+	}
+	var cc map[string]any
+	if err := json.Unmarshal(raw, &cc); err == nil {
+		var txt string
+		var toolCalls []map[string]any
+		if choices, ok := cc["choices"].([]any); ok && len(choices) > 0 {
+			if ch, ok := choices[0].(map[string]any); ok {
+				if msg, ok := ch["message"].(map[string]any); ok {
+					txt, _ = msg["content"].(string)
+					if tcs, ok := msg["tool_calls"].([]any); ok {
+						for _, rawTC := range tcs {
+							if tc, ok := rawTC.(map[string]any); ok {
+								toolCalls = append(toolCalls, tc)
+							}
+						}
+					}
+				}
+			}
+		}
+		if outBytes, err := json.Marshal(buildResponsesObject(txt, toolCalls, 0, 0)); err == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Del("Content-Length")
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(outBytes)
+			return resp.StatusCode, nil
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(raw)
+	return resp.StatusCode, nil
 }

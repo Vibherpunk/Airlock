@@ -202,7 +202,7 @@ airlock wrap muse --workflow coding -- muse
 airlock wrap muse --workflow health -- muse
 ```
 
-For Dockerized Amuse (`docker-compose.yml`), add `"host.docker.internal"` to `extra_allowed_hosts` in `~/.config/airlock/policy.json`, point `OPENAI_BASE_URL` at `http://host.docker.internal:8440/h/amuse/w/<workflow>/openai/v1`, and set `AMUSE_LLM_API=chat_completions` for `local_only` workflows (local oMLX serves `/v1/chat/completions`, not `/v1/responses`).
+For Dockerized Amuse (`docker-compose.yml`), add `"host.docker.internal"` to `extra_allowed_hosts` in `~/.config/airlock/policy.json` and point `OPENAI_BASE_URL` at `http://host.docker.internal:8440/h/amuse/w/<workflow>/openai/v1` (or `.../local/v1`). Airlock automatically translates `/v1/responses` requests and SSE/JSON streams to and from `/v1/chat/completions` when routing to local `oMLX`.
 
 ### Offline CLI helpers
 

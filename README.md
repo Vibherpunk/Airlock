@@ -139,9 +139,16 @@ Multiplying `$`-prefixed numbers by a session scalar inside an HTTP proxy leaks 
 
 Airlock scans `thinking` and `redacted_thinking` blocks for hard-block leaks without mutating or rehydrating them, keeping cryptographic signatures valid across turns. Arbitrary user-data keys named `"signature"` inside tool arguments do not trigger this exemption.
 
-### Event-block SSE rehydration
+### Event-block SSE & fuzzy rehydration
 
-`RehydrateSSE` buffers each complete SSE event block rather than processing isolated lines. A per-channel sliding window holds trailing `AIRLOCK_` prefixes until the full token arrives, escapes replacement strings inside tool `arguments` and `partial_json`, and flushes before `finish_reason`, `content_block_stop`, `message_stop`, or `[DONE]` (Gemini text flushes at EOF). Non-streaming JSON responses run through `RehydrateJSON`, which restores tokens at the AST string level.
+`RehydrateSSE` buffers each complete SSE event block rather than processing isolated lines. A per-channel sliding window holds trailing `AIRLOCK_` and synthetic-token prefixes until the full token arrives, escapes replacement strings inside tool `arguments` and `partial_json`, and flushes before `finish_reason`, `content_block_stop`, `message_stop`, or `[DONE]` (Gemini text flushes at EOF). Non-streaming JSON responses run through `RehydrateJSON`, which restores tokens at the AST string level. Both paths include a case- and separator-tolerant fallback (`airlock_ent_01`, `AIRLOCK-ENT-01`, `airlock ent 01`) in case a cloud model reformats a placeholder.
+
+### Format-preserving tokens, encrypted vault persistence, and local NER
+
+- **Format-preserving placeholders (`format_preserving_tokens: true` by default):** Emails become `redacted_01@airlock.invalid`, phone numbers become `+1-555-010-0001`, Luhn-validated cards become synthetic Luhn-valid `4000-0000-0000-0010`, and 9-digit SSNs become reserved `900-00-0001` so cloud models and schema validators do not trip on placeholder syntax.
+- **Typed entity tags:** `custom_entities` supports `category` values `"entity"` (`AIRLOCK_ENT_*`), `"person"` (`AIRLOCK_PERSON_*`), `"org"` (`AIRLOCK_ORG_*`), `"product"` (`AIRLOCK_PROD_*`), `"project"` (`AIRLOCK_PROJ_*`), and `"address"` (`AIRLOCK_ADDR_*`).
+- **AES-256-GCM session persistence (`vault_persist_path` / `vault_key_path`):** Active session mappings persist encrypted at `~/.local/state/airlock/vault.enc` (`0600`) with an auto-generated 32-byte key at `~/.config/airlock/vault.key` (`0600`) so multi-turn threads survive daemon restarts within `session_ttl_seconds`. Clear `vault_persist_path` for strictly RAM-only sessions.
+- **Optional local NER (`enable_local_ner: true`):** When enabled, Airlock queries your local `oMLX` backend (`local.base_url`) with a 2.5s timeout to detect unlisted `person`, `org`, and `address` strings verbatim before vaulting, failing open to regex/entity rules if local inference is unavailable.
 
 ### Perimeter guards and decompression
 

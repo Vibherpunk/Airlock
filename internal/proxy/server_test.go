@@ -37,6 +37,8 @@ func newTestServerWithPolicy(t *testing.T, p *config.Policy) *Server {
 func testPolicy(cloudURL, localURL, auditPath string) *config.Policy {
 	p := config.DefaultPolicy()
 	p.AuditLogPath = auditPath
+	p.VaultPersistPath = ""
+	p.VaultKeyPath = ""
 	p.Local.BaseURL = localURL
 	p.Local.DefaultModel = "local-qwen-27b"
 	p.Upstreams["openai"] = cloudURL
@@ -667,5 +669,50 @@ func TestDeterministicRoundTripSanitizationAndRehydration(t *testing.T) {
 			}
 		}
 		t.Logf("%s:\n  cloud_saw=%q\n  restored_ok=true", tc.name, seenByCloud)
+	}
+}
+
+func TestLocalNEREndToEndSanitizationAndRehydration(t *testing.T) {
+	nerBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"entities\":[{\"value\":\"Sarah Jenkins\",\"category\":\"person\"},{\"value\":\"742 Evergreen Terrace\",\"category\":\"address\"}]}"}}]}`))
+	}))
+	defer nerBackend.Close()
+
+	var cloudSaw string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(b, &req)
+		msgs, _ := req["messages"].([]any)
+		cloudSaw, _ = msgs[0].(map[string]any)["content"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		resp, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": cloudSaw}}},
+		})
+		_, _ = w.Write(resp)
+	}))
+	defer cloud.Close()
+
+	p := testPolicy(cloud.URL, nerBackend.URL, "")
+	p.EnableLocalNER = true
+	srv := newTestServerWithPolicy(t, p)
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/personal/openai/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"Mail Sarah Jenkins at 742 Evergreen Terrace"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(cloudSaw, "Sarah Jenkins") || strings.Contains(cloudSaw, "742 Evergreen Terrace") {
+		t.Fatalf("CRITICAL: soft PII leaked to cloud: %q", cloudSaw)
+	}
+	if !strings.Contains(cloudSaw, "AIRLOCK_PERSON_01") || !strings.Contains(cloudSaw, "AIRLOCK_ADDR_01") {
+		t.Fatalf("expected typed NER placeholders in cloud payload, got %q", cloudSaw)
+	}
+	if !strings.Contains(rec.Body.String(), "Sarah Jenkins") || !strings.Contains(rec.Body.String(), "742 Evergreen Terrace") {
+		t.Fatalf("expected soft PII restored in user response, got %q", rec.Body.String())
 	}
 }

@@ -2,13 +2,22 @@ package vault
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+var fuzzyAirlockRe = regexp.MustCompile(`(?i)\bairlock[\s_-]+([a-z0-9]+)[\s_-]+(\d+)\b`)
 
 const (
 	TokenPrefix        = "AIRLOCK_"
@@ -20,15 +29,17 @@ const (
 // Compiled strings.Replacer instances are cached so single-pass replacement is O(len(text))
 // without quadratic sorting or nested-token corruption.
 type Session struct {
-	mu           sync.RWMutex
-	forward      map[string]string
-	reverse      map[string]string
-	counters     map[string]int
-	maxTokLen    int
-	lastUsed     time.Time
-	fwdReplacer  *strings.Replacer
-	revReplacer  *strings.Replacer
-	escReplacer  *strings.Replacer
+	mu               sync.RWMutex
+	forward          map[string]string
+	reverse          map[string]string
+	counters         map[string]int
+	maxTokLen        int
+	lastUsed         time.Time
+	formatPreserving bool
+	onMutate         func()
+	fwdReplacer      *strings.Replacer
+	revReplacer      *strings.Replacer
+	escReplacer      *strings.Replacer
 }
 
 func newSession(now time.Time) *Session {
@@ -54,7 +65,14 @@ func (s *Session) GetOrCreate(category, raw string) string {
 	}
 	tag := normalizeTag(category)
 	s.counters[tag]++
-	tok := fmt.Sprintf("%s%s_%02d", TokenPrefix, tag, s.counters[tag])
+	n := s.counters[tag]
+	var tok string
+	if s.formatPreserving {
+		tok = mintFormatPreserving(category, raw, n)
+	}
+	if tok == "" {
+		tok = fmt.Sprintf("%s%s_%02d", TokenPrefix, tag, n)
+	}
 	s.forward[raw] = tok
 	s.reverse[tok] = raw
 	if len(tok) > s.maxTokLen {
@@ -64,6 +82,12 @@ func (s *Session) GetOrCreate(category, raw string) string {
 	s.fwdReplacer = nil
 	s.revReplacer = nil
 	s.escReplacer = nil
+	cb := s.onMutate
+	if cb != nil {
+		// Notify store persistence asynchronously after releasing lock via defer or directly;
+		// call outside s.mu by scheduling a non-blocking trigger.
+		go cb()
+	}
 	return tok
 }
 
@@ -76,29 +100,72 @@ func (s *Session) ReplaceKnown(text string) string {
 	return rep.Replace(text)
 }
 
-// Rehydrate performs single-pass longest-first replacement of AIRLOCK_* tokens back to raw values.
+// Rehydrate performs single-pass longest-first replacement of AIRLOCK_* and synthetic tokens
+// back to raw values, with fuzzy fallback for case/separator-mangled AIRLOCK_* tokens.
 func (s *Session) Rehydrate(text string) string {
-	if !strings.Contains(text, TokenPrefix) {
-		return text
-	}
 	rep := s.getReverseReplacer()
 	if rep == nil {
 		return text
 	}
-	return rep.Replace(text)
+	out := rep.Replace(text)
+	return s.rehydrateFuzzy(out, false)
 }
 
 // RehydrateJSONFragment performs single-pass replacement where each restored value is
 // escaped for safe inclusion inside an inner JSON string literal (e.g. tool call arguments / partial_json).
 func (s *Session) RehydrateJSONFragment(text string) string {
-	if !strings.Contains(text, TokenPrefix) {
-		return text
-	}
 	rep := s.getEscapedReplacer()
 	if rep == nil {
 		return text
 	}
-	return rep.Replace(text)
+	out := rep.Replace(text)
+	return s.rehydrateFuzzy(out, true)
+}
+
+func (s *Session) rehydrateFuzzy(text string, jsonEscape bool) string {
+	if !strings.Contains(strings.ToLower(text), "airlock") {
+		return text
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return fuzzyAirlockRe.ReplaceAllStringFunc(text, func(m string) string {
+		sub := fuzzyAirlockRe.FindStringSubmatch(m)
+		if len(sub) != 3 {
+			return m
+		}
+		norm := TokenPrefix + strings.ToUpper(sub[1]) + "_" + sub[2]
+		if raw, ok := s.reverse[norm]; ok {
+			if jsonEscape {
+				return escapeJSONStringBody(raw)
+			}
+			return raw
+		}
+		return m
+	})
+}
+
+// LongestTokenSuffixHold returns the length of the longest suffix of tail that is a strict
+// prefix of any minted token in this session (supporting both AIRLOCK_* and synthetic tokens).
+func (s *Session) LongestTokenSuffixHold(tail string) int {
+	if tail == "" {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	best := 0
+	for tok := range s.reverse {
+		maxCheck := len(tok) - 1
+		if len(tail) < maxCheck {
+			maxCheck = len(tail)
+		}
+		for l := maxCheck; l > best; l-- {
+			if strings.HasSuffix(tail, tok[:l]) {
+				best = l
+				break
+			}
+		}
+	}
+	return best
 }
 
 // HasLongerPrefix returns true if any vaulted token in this session starts with tail
@@ -259,13 +326,17 @@ func escapeJSONStringBody(raw string) string {
 	return s
 }
 
-// Store manages isolated RAM-only sessions with background and opportunistic TTL eviction.
+// Store manages isolated sessions with background and opportunistic TTL eviction,
+// optional format-preserving synthetic tokens, and optional AES-256-GCM encrypted disk persistence.
 type Store struct {
-	mu       sync.Mutex
-	ttl      time.Duration
-	sessions map[string]*Session
-	stopCh   chan struct{}
-	once     sync.Once
+	mu               sync.Mutex
+	ttl              time.Duration
+	sessions         map[string]*Session
+	formatPreserving bool
+	persistPath      string
+	persistKey       []byte
+	stopCh           chan struct{}
+	once             sync.Once
 }
 
 // NewStore creates a RAM-only session store with TTL eviction and a background reaper.
@@ -302,11 +373,201 @@ func NewStore(ttl time.Duration) *Store {
 	return st
 }
 
-// Close stops the background TTL reaper.
+// Close stops the background TTL reaper and persists active sessions if persistence is enabled.
 func (st *Store) Close() {
 	st.once.Do(func() {
 		close(st.stopCh)
+		_ = st.Save()
 	})
+}
+
+// SetFormatPreserving enables or disables format-preserving synthetic placeholders for new sessions.
+func (st *Store) SetFormatPreserving(enabled bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.formatPreserving = enabled
+}
+
+// EnablePersistence configures AES-256-GCM encrypted session persistence at vaultPath using keyPath.
+// If keyPath does not exist, a random 32-byte key is created with 0600 permissions.
+// Any existing non-expired sessions in vaultPath are loaded into memory immediately.
+func (st *Store) EnablePersistence(vaultPath, keyPath string) error {
+	key, err := loadOrCreateKey(keyPath)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	st.persistPath = vaultPath
+	st.persistKey = key
+	st.mu.Unlock()
+	return st.loadFromDisk()
+}
+
+type persistedSession struct {
+	Forward  map[string]string `json:"forward"`
+	Reverse  map[string]string `json:"reverse"`
+	Counters map[string]int    `json:"counters"`
+	MaxLen   int               `json:"max_len"`
+	LastUsed time.Time         `json:"last_used"`
+}
+
+// Save writes all non-expired sessions to the encrypted vault file atomically (0600).
+func (st *Store) Save() error {
+	st.mu.Lock()
+	if st.persistPath == "" || len(st.persistKey) != 32 {
+		st.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	st.pruneLocked(now)
+	snap := make(map[string]persistedSession, len(st.sessions))
+	for id, s := range st.sessions {
+		s.mu.RLock()
+		if len(s.forward) > 0 {
+			fwd := make(map[string]string, len(s.forward))
+			for k, v := range s.forward {
+				fwd[k] = v
+			}
+			rev := make(map[string]string, len(s.reverse))
+			for k, v := range s.reverse {
+				rev[k] = v
+			}
+			cnt := make(map[string]int, len(s.counters))
+			for k, v := range s.counters {
+				cnt[k] = v
+			}
+			snap[id] = persistedSession{
+				Forward:  fwd,
+				Reverse:  rev,
+				Counters: cnt,
+				MaxLen:   s.maxTokLen,
+				LastUsed: s.lastUsed,
+			}
+		}
+		s.mu.RUnlock()
+	}
+	path := st.persistPath
+	key := append([]byte(nil), st.persistKey...)
+	st.mu.Unlock()
+
+	plain, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return err
+	}
+	sealed := gcm.Seal(nonce, nonce, plain, nil)
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".vault-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(sealed); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+func (st *Store) loadFromDisk() error {
+	st.mu.Lock()
+	path := st.persistPath
+	key := append([]byte(nil), st.persistKey...)
+	ttl := st.ttl
+	fp := st.formatPreserving
+	st.mu.Unlock()
+	if path == "" || len(key) != 32 {
+		return nil
+	}
+	sealed, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return err
+	}
+	if len(sealed) < gcm.NonceSize() {
+		return fmt.Errorf("corrupt vault file")
+	}
+	nonce, ct := sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ct, nil)
+	if err != nil {
+		return err
+	}
+	var snap map[string]persistedSession
+	if err := json.Unmarshal(plain, &snap); err != nil {
+		return err
+	}
+	now := time.Now()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for id, ps := range snap {
+		if now.Sub(ps.LastUsed) > ttl {
+			continue
+		}
+		s := newSession(ps.LastUsed)
+		s.forward = ps.Forward
+		s.reverse = ps.Reverse
+		s.counters = ps.Counters
+		s.maxTokLen = ps.MaxLen
+		s.formatPreserving = fp
+		s.onMutate = func() { _ = st.Save() }
+		st.sessions[id] = s
+	}
+	return nil
+}
+
+func loadOrCreateKey(keyPath string) ([]byte, error) {
+	b, err := os.ReadFile(keyPath)
+	if err == nil && len(b) == 32 {
+		return b, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		return nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 // Get returns or creates a session by ID, pruning expired sessions opportunistically.
@@ -322,6 +583,10 @@ func (st *Store) Get(sessionID string) *Session {
 		return s
 	}
 	s := newSession(now)
+	s.formatPreserving = st.formatPreserving
+	if st.persistPath != "" {
+		s.onMutate = func() { _ = st.Save() }
+	}
 	st.sessions[sessionID] = s
 	return s
 }
@@ -354,12 +619,68 @@ func (st *Store) pruneLocked(now time.Time) {
 	}
 }
 
+func mintFormatPreserving(category, raw string, n int) string {
+	switch strings.ToLower(category) {
+	case "pii_contact", "email":
+		if strings.Contains(raw, "@") {
+			return fmt.Sprintf("redacted_%02d@airlock.invalid", n)
+		}
+		digits := 0
+		for i := 0; i < len(raw); i++ {
+			if raw[i] >= '0' && raw[i] <= '9' {
+				digits++
+			}
+		}
+		if digits >= 7 {
+			return fmt.Sprintf("+1-555-010-%04d", n%10000)
+		}
+	case "finance_card":
+		// Synthetic Visa-shaped 4000-0000-0000-0XX<luhn> that passes Luhn checks.
+		prefix := fmt.Sprintf("4000000000000%02d", n%100)
+		sum := 0
+		alt := true
+		for i := len(prefix) - 1; i >= 0; i-- {
+			d := int(prefix[i] - '0')
+			if alt {
+				d *= 2
+				if d > 9 {
+					d -= 9
+				}
+			}
+			sum += d
+			alt = !alt
+		}
+		check := (10 - (sum % 10)) % 10
+		return fmt.Sprintf("4000-0000-0000-0%02d%d", n%100, check)
+	case "identity":
+		// Reserved 900-00-XXXX SSN-shaped placeholder (never issued by SSA).
+		digits := 0
+		for i := 0; i < len(raw); i++ {
+			if raw[i] >= '0' && raw[i] <= '9' {
+				digits++
+			}
+		}
+		if digits == 9 {
+			return fmt.Sprintf("900-00-%04d", n%10000)
+		}
+	}
+	return ""
+}
+
 func normalizeTag(category string) string {
 	switch strings.ToLower(category) {
 	case "pii_contact", "email":
 		return "PII"
-	case "entity", "person":
+	case "entity":
 		return "ENT"
+	case "person":
+		return "PERSON"
+	case "org", "organization", "company":
+		return "ORG"
+	case "product":
+		return "PROD"
+	case "project":
+		return "PROJ"
 	case "address":
 		return "ADDR"
 	case "path":

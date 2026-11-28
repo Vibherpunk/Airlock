@@ -106,6 +106,7 @@ func trailingHoldLen(s string, maxLen int, sess *vault.Session) int {
 		}
 	}
 
+	best := 0
 	prefix := vault.TokenPrefix
 	maxCheck := len(prefix) - 1
 	if len(s) < maxCheck {
@@ -113,10 +114,16 @@ func trailingHoldLen(s string, maxLen int, sess *vault.Session) int {
 	}
 	for n := maxCheck; n >= 1; n-- {
 		if strings.HasSuffix(s, prefix[:n]) {
-			return n
+			best = n
+			break
 		}
 	}
-	return 0
+	if sess != nil {
+		if h := sess.LongestTokenSuffixHold(s[searchStart:]); h > best {
+			best = h
+		}
+	}
+	return best
 }
 
 func allTokenChars(s string) bool {

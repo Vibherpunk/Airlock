@@ -138,12 +138,20 @@ func NewServerWithPath(p *config.Policy, policyPath string, auditor *audit.Logge
 		maxConc = 64
 	}
 
+	st := vault.NewStore(p.SessionTTL())
+	st.SetFormatPreserving(p.FormatPreservingTokens)
+	if p.VaultPersistPath != "" && p.VaultKeyPath != "" {
+		if err := st.EnablePersistence(p.VaultPersistPath, p.VaultKeyPath); err != nil {
+			return nil, fmt.Errorf("enable vault persistence: %w", err)
+		}
+	}
+
 	return &Server{
 		policy:       p,
 		policyPath:   policyPath,
 		csrfToken:    generateCSRFToken(),
 		engine:       detector.NewEngine(p.CustomEntities, p.SensitivePaths),
-		sessions:     vault.NewStore(p.SessionTTL()),
+		sessions:     st,
 		auditor:      auditor,
 		cloudClient:  &http.Client{Transport: cloudTransport, Timeout: 0, CheckRedirect: noRedirect},
 		localClient:  &http.Client{Transport: localTransport, Timeout: 0, CheckRedirect: noRedirect},
@@ -384,12 +392,28 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	outboundBody := rawBody
 	var walkRes *schema.WalkResult
 	if len(rawBody) > 0 {
+		reqEng := eng
+		if p.EnableLocalNER && wf.Mode == config.ModeCloudGated {
+			ner := detector.NewLocalNER(p.Local.BaseURL, p.Local.DefaultModel)
+			if nerHits := ner.Extract(r.Context(), string(rawBody)); len(nerHits) > 0 {
+				merged := make([]config.CustomEntity, 0, len(p.CustomEntities)+len(nerHits))
+				merged = append(merged, p.CustomEntities...)
+				for _, nh := range nerHits {
+					merged = append(merged, config.CustomEntity{
+						Value:    nh.Value,
+						Category: nh.Category,
+						Action:   "redact",
+					})
+				}
+				reqEng = detector.NewEngine(merged, p.SensitivePaths)
+			}
+		}
 		opts := schema.Options{
 			BlockSet:  blockSet,
 			RedactSet: redactSet,
 			Session:   sess,
 		}
-		sanitized, res, err := schema.InspectAndSanitize(rawBody, eng, opts)
+		sanitized, res, err := schema.InspectAndSanitize(rawBody, reqEng, opts)
 		if err != nil {
 			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusBadRequest, nil, nil, nil, "fail-closed: invalid JSON body", start)
 			writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_json", "Blocked (fail-closed): cloud-bound inference body must be strict valid JSON without duplicate keys")

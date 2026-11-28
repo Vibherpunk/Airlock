@@ -63,8 +63,12 @@ type Policy struct {
 	AuditLogPath       string                    `json:"audit_log_path"`
 	MaxBodyBytes       int64                     `json:"max_body_bytes"`
 	MaxConcurrent      int                       `json:"max_concurrent_requests"`
-	SessionTTLSecs     int                       `json:"session_ttl_seconds"`
-	DefaultWorkflow    string                    `json:"default_workflow"`
+	SessionTTLSecs         int                       `json:"session_ttl_seconds"`
+	FormatPreservingTokens bool                      `json:"format_preserving_tokens,omitempty"`
+	EnableLocalNER         bool                      `json:"enable_local_ner,omitempty"`
+	VaultPersistPath       string                    `json:"vault_persist_path,omitempty"`
+	VaultKeyPath           string                    `json:"vault_key_path,omitempty"`
+	DefaultWorkflow        string                    `json:"default_workflow"`
 	CloudModelOverride string                    `json:"cloud_model_override,omitempty"`
 	ReasoningEffort    string                    `json:"reasoning_effort,omitempty"` // "", "low", "medium", "high"
 	DisabledProviders  []string                  `json:"disabled_providers,omitempty"`
@@ -139,6 +143,11 @@ func DefaultCloudRedactCategories() []string {
 	return []string{
 		"pii_contact",
 		"entity",
+		"person",
+		"org",
+		"product",
+		"project",
+		"address",
 		"path",
 		"identity",
 		"health",
@@ -176,9 +185,12 @@ func DefaultPolicy() *Policy {
 		AuthTokenFile:   tokenPath,
 		AuditLogPath:    auditPath,
 		MaxBodyBytes:    10 * 1024 * 1024, // 10 MiB hard cap
-		MaxConcurrent:   64,
-		SessionTTLSecs:  7200, // 2 hours RAM-only TTL
-		DefaultWorkflow: "coding",
+		MaxConcurrent:          64,
+		SessionTTLSecs:         7200, // 2 hours TTL
+		FormatPreservingTokens: true,
+		VaultPersistPath:       filepath.Join(home, ".local", "state", "airlock", "vault.enc"),
+		VaultKeyPath:           filepath.Join(home, ".config", "airlock", "vault.key"),
+		DefaultWorkflow:        "coding",
 		Local: LocalBackend{
 			BaseURL:      "http://127.0.0.1:8000",
 			DefaultModel: "Qwen3.6-35B-A3B-oQ3e-mtp",

@@ -97,16 +97,38 @@ func (e *Engine) Scan(text string) []Finding {
 	// 1. Direct scan on original text (preserves exact byte offsets for redaction).
 	out = append(out, e.scanRaw(text, false)...)
 
+	// Shadow duplicates of a directly visible finding are not evasion: the
+	// shadow passes rescan a transformed copy of this same string, so when
+	// normalization changed an unrelated character (e.g. an em-dash elsewhere
+	// in the text), a plainly visible value is matched again and would fail
+	// closed. Drop shadow findings per (rule, value) up to the count found
+	// directly; any excess means a hidden extra instance and still blocks.
+	directCount := make(map[string]int, len(out))
+	for _, f := range out {
+		directCount[f.RuleID+"\x00"+f.Value]++
+	}
+	shadowSeen := make(map[string]int)
+	appendShadow := func(fs []Finding) {
+		for _, f := range fs {
+			k := f.RuleID + "\x00" + f.Value
+			shadowSeen[k]++
+			if shadowSeen[k] <= directCount[k] {
+				continue
+			}
+			out = append(out, f)
+		}
+	}
+
 	// 2. Shadow scan on Unicode-normalized text if normalization changed anything.
 	norm := NormalizeForScan(text)
 	if norm != text {
-		out = append(out, e.scanRaw(norm, true)...)
+		appendShadow(e.scanRaw(norm, true))
 	}
 
 	// 3. Shadow scan on lossy %XX-decoded text (won't abort on stray "100%").
 	urlDec := LossyPercentDecode(norm)
 	if urlDec != norm {
-		out = append(out, e.scanRaw(urlDec, true)...)
+		appendShadow(e.scanRaw(urlDec, true))
 	}
 
 	// 4. Shadow scan inside embedded base64 blobs (including inside URL-decoded form) for hard-block classes.

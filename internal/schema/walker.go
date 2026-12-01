@@ -19,15 +19,25 @@ type WalkResult struct {
 	RedactedCount      int
 	RedactedRules      map[string]int
 	RedactedCategories map[string]int
-	HasMultimodal      bool
-	MultimodalKinds    []string
-	Mutated            bool
+	// DivertCategories counts shadow findings whose category is in
+	// Options.DivertSet: the walker does not block or redact them; it signals
+	// the caller (proxy) to route the original payload to the local backend.
+	DivertCategories map[string]int
+	// ShadowCategories counts non-block shadow findings that were degraded
+	// to whole-value redaction (audit/metrics parity with RedactedCategories).
+	ShadowCategories map[string]int
+	HasMultimodal    bool
+	MultimodalKinds  []string
+	Mutated          bool
 }
 
 // Options controls what categories hard-block vs. reversibly redact during AST traversal.
 type Options struct {
 	BlockSet  map[string]bool
 	RedactSet map[string]bool
+	// DivertSet lists categories whose shadow findings signal a local divert
+	// instead of blocking or redacting. May be nil (behaves as empty).
+	DivertSet map[string]bool
 	Session   *vault.Session
 }
 
@@ -59,6 +69,8 @@ func InspectAndSanitize(rawJSON []byte, eng *detector.Engine, opts Options) ([]b
 	res := &WalkResult{
 		RedactedRules:      make(map[string]int),
 		RedactedCategories: make(map[string]int),
+		DivertCategories:   make(map[string]int),
+		ShadowCategories:   make(map[string]int),
 	}
 	mutatedRoot := walkNode(root, "", false, false, eng, opts, res)
 	if len(res.BlockFindings) > 0 {
@@ -243,6 +255,43 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 	}
 }
 
+// findingAction is the per-finding policy decision made by classifyFinding.
+type findingAction int
+
+const (
+	actionIgnore findingAction = iota
+	actionBlock
+	actionDivert
+	actionShadowRedact
+	actionRedact
+)
+
+// classifyFinding applies the single classification rule for one finding, in
+// strict order (the order is the security argument — do not reorder):
+//  1. BlockSet category -> block (secrets hard-block in every form).
+//  2. Shadow finding in DivertSet -> divert signal (no block, no redact).
+//  3. Shadow finding in RedactSet -> whole-value redaction (no span exists).
+//  4. Direct finding in RedactSet -> span redaction.
+//  5. Otherwise -> ignore.
+func classifyFinding(f detector.Finding, opts Options) findingAction {
+	if opts.BlockSet[f.Category] {
+		return actionBlock
+	}
+	if f.FromShadow {
+		if opts.DivertSet[f.Category] {
+			return actionDivert
+		}
+		if opts.RedactSet[f.Category] {
+			return actionShadowRedact
+		}
+		return actionIgnore
+	}
+	if opts.RedactSet[f.Category] {
+		return actionRedact
+	}
+	return actionIgnore
+}
+
 func processString(s string, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) string {
 	if s == "" {
 		return s
@@ -262,21 +311,43 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 		return s
 	}
 
+	// Defensive init: InspectAndSanitize initialises these, but never panic
+	// on a hand-built WalkResult.
+	if res.DivertCategories == nil {
+		res.DivertCategories = make(map[string]int)
+	}
+	if res.ShadowCategories == nil {
+		res.ShadowCategories = make(map[string]int)
+	}
+
 	// 1. CRITICAL SECURITY INVARIANT: Scan the ORIGINAL unmutated string FIRST for BlockSet findings
 	//    (before ReplaceKnown can alter any secret substring!).
+	//    Classification order (do not reorder — the order is the security argument):
+	//    BlockSet first, then shadow+divert, then shadow+redact, then direct redact.
 	origFindings := eng.Scan(s)
 	var origRedact []detector.Finding
+	var shadowDivert, shadowRedact bool
+	var shadowCat, shadowRule string
+	noteShadow := func(f detector.Finding, act findingAction) {
+		switch act {
+		case actionDivert:
+			res.DivertCategories[f.Category]++
+			shadowDivert = true
+		case actionShadowRedact:
+			res.ShadowCategories[f.Category]++
+			if !shadowRedact {
+				shadowCat, shadowRule = f.Category, f.RuleID
+			}
+			shadowRedact = true
+		}
+	}
 	for _, f := range origFindings {
-		if opts.BlockSet[f.Category] {
+		switch act := classifyFinding(f, opts); act {
+		case actionBlock:
 			res.BlockFindings = append(res.BlockFindings, f)
-			continue
-		}
-		if f.FromShadow && opts.RedactSet[f.Category] {
-			// Obfuscated shadow encodings (Unicode Cf, %XX, base64) must fail closed.
-			res.BlockFindings = append(res.BlockFindings, f)
-			continue
-		}
-		if !f.FromShadow && opts.RedactSet[f.Category] {
+		case actionDivert, actionShadowRedact:
+			noteShadow(f, act)
+		case actionRedact:
 			origRedact = append(origRedact, f)
 		}
 	}
@@ -285,10 +356,15 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 	var ctxRedactCat, ctxRedactRule string
 	if parentKey != "" && !immutableProtocolKeys[parentKey] {
 		for _, f := range eng.Scan(parentKey + "=" + s) {
-			if opts.BlockSet[f.Category] || (f.FromShadow && opts.RedactSet[f.Category]) {
+			switch act := classifyFinding(f, opts); act {
+			case actionBlock:
 				res.BlockFindings = append(res.BlockFindings, f)
-			} else if opts.RedactSet[f.Category] && ctxRedactCat == "" {
-				ctxRedactCat, ctxRedactRule = f.Category, f.RuleID
+			case actionDivert, actionShadowRedact:
+				noteShadow(f, act)
+			case actionRedact:
+				if ctxRedactCat == "" {
+					ctxRedactCat, ctxRedactRule = f.Category, f.RuleID
+				}
 			}
 		}
 	}
@@ -296,12 +372,35 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 		return s
 	}
 
-	// If field is read-only or no redaction configured, block any contextual RedactSet hit.
+	// A diverted string is forwarded to the local backend in its original
+	// form by the caller: do not redact it here, and do not fail closed just
+	// because this string itself cannot be redacted.
+	if shadowDivert {
+		return s
+	}
+
+	// If the string cannot be redacted (read-only or no session), content
+	// that only exists in shadow form — or that matched only via context —
+	// still fails closed: there is no safe way to forward it to the cloud.
 	if readOnly || opts.Session == nil || len(opts.RedactSet) == 0 {
-		if ctxRedactCat != "" {
+		if shadowRedact {
+			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: shadowRule, Category: shadowCat, Value: s})
+		} else if ctxRedactCat != "" {
 			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: ctxRedactRule, Category: ctxRedactCat, Value: s})
 		}
 		return s
+	}
+
+	// A shadow finding has no span in the original string (Start=-1), so it
+	// cannot be span-redacted: degrade to whole-value vault redaction, the
+	// same treatment as a contextual-only hit below. This subsumes any
+	// direct spans in the same string.
+	if shadowRedact {
+		res.RedactedCount++
+		res.RedactedRules[shadowRule]++
+		res.RedactedCategories[shadowCat]++
+		res.Mutated = true
+		return opts.Session.GetOrCreate(shadowCat, s)
 	}
 
 	// If the entire JSON string value was matched via parentKey=s context (e.g. {"mrn":"99482104"}),

@@ -165,3 +165,35 @@ func TestMergeNonOverlappingSpansUnionsPartialOverlaps(t *testing.T) {
 		t.Fatalf("unexpected second span: %+v", merged[1])
 	}
 }
+
+// TestScanStillReturnsExcessShadowFindings pins the detector contract this
+// fix relies on: Scan() keeps returning excess shadow findings for ALL
+// categories (policy interpretation lives in the schema walker / proxy, not
+// here). A future "fix it in the detector" change must fail here first.
+func TestScanStillReturnsExcessShadowFindings(t *testing.T) {
+	eng := NewEngine(nil, nil)
+
+	cases := []struct {
+		name string
+		text string
+		cat  string
+	}{
+		{"percent_encoded_email", "again jane.real%40acme.io end", CatPIIContact},
+		{"percent_encoded_secret", "100% done key=sk%5Flive%5F" + "99a8b7c6d5e4f3a2b1c0d9e8f7", CatSecret},
+	}
+	for _, tc := range cases {
+		findings := eng.Scan(tc.text)
+		found := false
+		for _, f := range findings {
+			if f.Category == tc.cat && f.FromShadow {
+				found = true
+				if f.Start != -1 {
+					t.Errorf("%s: shadow finding must carry Start=-1, got %+v", tc.name, f)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected a FromShadow finding in category %q, got %+v", tc.name, tc.cat, findings)
+		}
+	}
+}

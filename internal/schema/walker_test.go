@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -207,4 +208,250 @@ func TestMultimodalDetectionAcrossProviders(t *testing.T) {
 			t.Errorf("failed to detect multimodal payload: %s", s)
 		}
 	}
+}
+
+func shadowTestOptions(sess *vault.Session, divert bool) Options {
+	opts := Options{
+		BlockSet: map[string]bool{detector.CatSecret: true},
+		RedactSet: map[string]bool{
+			detector.CatPIIContact: true,
+			detector.CatIdentity:   true,
+			detector.CatHealth:     true,
+			detector.CatFinance:    true,
+		},
+		Session: sess,
+	}
+	if divert {
+		opts.DivertSet = map[string]bool{
+			detector.CatIdentity: true,
+			detector.CatHealth:   true,
+			detector.CatFinance:  true,
+		}
+	}
+	return opts
+}
+
+func contentPayload(t *testing.T, content string) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []any{map[string]any{"role": "user", "content": content}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func contentOf(t *testing.T, out []byte) string {
+	t.Helper()
+	var parsed map[string]any
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("output is not valid JSON: %v (%s)", err, out)
+	}
+	msgs, _ := parsed["messages"].([]any)
+	if len(msgs) == 0 {
+		t.Fatalf("no messages in output: %s", out)
+	}
+	s, _ := msgs[0].(map[string]any)["content"].(string)
+	return s
+}
+
+// TestShadowFindingsDegradeExceptSecrets pins the approved split: shadow
+// (encoded / excess) findings hard-block only for the secret category; every
+// other category redacts-and-proceeds, or diverts where DivertSet configures it.
+func TestShadowFindingsDegradeExceptSecrets(t *testing.T) {
+	eng := detector.NewEngine(nil, nil)
+	newSess := func() *vault.Session {
+		st := vault.NewStore(time.Hour)
+		t.Cleanup(st.Close)
+		return st.Get("shadow-test")
+	}
+
+	// 1. Run-1490 regression: plain + percent-encoded copies of the same
+	// email / street address must redact (whole-value), never block.
+	t.Run("encoded_pii_contact_redacts_not_blocks", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			content   string
+			forbidden []string
+		}{
+			{
+				name:      "email",
+				content:   "Reach jane.real@acme.io \u2014 again jane.real%40acme.io end",
+				forbidden: []string{"jane.real@acme.io", "jane.real%40acme.io", "%40acme.io"},
+			},
+			{
+				name:      "street_address",
+				content:   "Home 742 Evergreen Terrace \u2014 again 742%20Evergreen%20Terrace end",
+				forbidden: []string{"742 Evergreen Terrace", "742%20Evergreen%20Terrace", "Evergreen"},
+			},
+		}
+		for _, tc := range cases {
+			out, res, err := InspectAndSanitize(contentPayload(t, tc.content), eng, shadowTestOptions(newSess(), true))
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if len(res.BlockFindings) != 0 {
+				t.Fatalf("%s: shadow pii_contact blocked (run-1490 regression): %+v", tc.name, res.BlockFindings)
+			}
+			if res.ShadowCategories[detector.CatPIIContact] == 0 {
+				t.Fatalf("%s: expected ShadowCategories[pii_contact] > 0, got %+v", tc.name, res.ShadowCategories)
+			}
+			got := contentOf(t, out)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("%s: forwarded content still contains %q: %q", tc.name, bad, got)
+				}
+			}
+			if !strings.HasPrefix(got, "AIRLOCK_") || strings.Count(got, " ") != 0 {
+				t.Fatalf("%s: expected a single whole-value vault token, got %q", tc.name, got)
+			}
+		}
+	})
+
+	// 2. Encoded/shadow secrets still hard-block, in every form.
+	t.Run("encoded_secret_still_blocks", func(t *testing.T) {
+		b64Secret := base64.RawURLEncoding.EncodeToString([]byte("STRIPE_KEY=sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7"))
+		cases := []struct {
+			name    string
+			payload []byte
+		}{
+			{"percent_encoded", contentPayload(t, "100% done key=sk%5Flive%5F"+"99a8b7c6d5e4f3a2b1c0d9e8f7")},
+			{"base64", contentPayload(t, "payload: "+b64Secret)},
+			{"contextual_percent_encoded", []byte(`{"tool_use":{"input":{"aws_secret_access_key":"wJalrXUtnFEMI%2FK7MDENG%2FbPxRfiCYEXAMPLEKEY"}}}`)},
+		}
+		for _, tc := range cases {
+			out, res, err := InspectAndSanitize(tc.payload, eng, shadowTestOptions(newSess(), true))
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if len(res.BlockFindings) == 0 {
+				t.Fatalf("%s: encoded secret was NOT blocked (out=%s)", tc.name, out)
+			}
+			foundSecret := false
+			for _, f := range res.BlockFindings {
+				if f.Category == detector.CatSecret {
+					foundSecret = true
+				}
+			}
+			if !foundSecret {
+				t.Fatalf("%s: expected a secret block finding, got %+v", tc.name, res.BlockFindings)
+			}
+			if out != nil {
+				t.Fatalf("%s: blocked payload must not produce sanitized output, got %s", tc.name, out)
+			}
+		}
+	})
+
+	// 3. Shadow identity with divert configured -> divert signal, no block,
+	// no mutation of the string.
+	t.Run("shadow_identity_diverts_when_configured", func(t *testing.T) {
+		content := "Check SSN 412\u200b-34\u2060-5678 please"
+		out, res, err := InspectAndSanitize(contentPayload(t, content), eng, shadowTestOptions(newSess(), true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.BlockFindings) != 0 {
+			t.Fatalf("shadow identity blocked instead of diverting: %+v", res.BlockFindings)
+		}
+		if res.DivertCategories[detector.CatIdentity] == 0 {
+			t.Fatalf("expected DivertCategories[identity] > 0, got %+v", res.DivertCategories)
+		}
+		if got := contentOf(t, out); got != content {
+			t.Fatalf("diverted string must be returned unmutated: got %q want %q", got, content)
+		}
+	})
+
+	// 4. Shadow health with divert configured -> divert signal.
+	t.Run("shadow_health_diverts_when_configured", func(t *testing.T) {
+		content := "Patient MRN%3A 99482104 today"
+		out, res, err := InspectAndSanitize(contentPayload(t, content), eng, shadowTestOptions(newSess(), true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.BlockFindings) != 0 {
+			t.Fatalf("shadow health blocked instead of diverting: %+v", res.BlockFindings)
+		}
+		if res.DivertCategories[detector.CatHealth] == 0 {
+			t.Fatalf("expected DivertCategories[health] > 0, got %+v (findings=%+v)", res.DivertCategories, res.BlockFindings)
+		}
+		if got := contentOf(t, out); got != content {
+			t.Fatalf("diverted string must be returned unmutated: got %q want %q", got, content)
+		}
+	})
+
+	// 5. Same shadow identity/health WITHOUT divert -> whole-value redact.
+	t.Run("shadow_identity_health_redact_without_divert", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			content   string
+			cat       string
+			forbidden []string
+		}{
+			{"identity", "Check SSN 412\u200b-34\u2060-5678 please", detector.CatIdentity, []string{"412", "5678"}},
+			{"health", "Patient MRN%3A 99482104 today", detector.CatHealth, []string{"99482104", "MRN%3A", "MRN"}},
+		}
+		for _, tc := range cases {
+			out, res, err := InspectAndSanitize(contentPayload(t, tc.content), eng, shadowTestOptions(newSess(), false))
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if len(res.BlockFindings) != 0 {
+				t.Fatalf("%s: shadow finding blocked without divert: %+v", tc.name, res.BlockFindings)
+			}
+			if len(res.DivertCategories) != 0 {
+				t.Fatalf("%s: unexpected divert categories without DivertSet: %+v", tc.name, res.DivertCategories)
+			}
+			if res.RedactedCategories[tc.cat] == 0 {
+				t.Fatalf("%s: expected RedactedCategories[%s] > 0, got %+v", tc.name, tc.cat, res.RedactedCategories)
+			}
+			got := contentOf(t, out)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("%s: forwarded content still contains %q: %q", tc.name, bad, got)
+				}
+			}
+			if !strings.HasPrefix(got, "AIRLOCK_") {
+				t.Fatalf("%s: expected whole-value vault token, got %q", tc.name, got)
+			}
+		}
+	})
+
+	// 6. BlockSet precedence: a category folded into BlockSet (block_only
+	// shape) still blocks in shadow form — ordering invariant pin.
+	t.Run("blockset_precedence_over_shadow_degrade", func(t *testing.T) {
+		opts := shadowTestOptions(newSess(), true)
+		opts.BlockSet[detector.CatPIIContact] = true
+		_, res, err := InspectAndSanitize(contentPayload(t, "Reach jane.real@acme.io \u2014 again jane.real%40acme.io end"), eng, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.BlockFindings) == 0 {
+			t.Fatalf("pii_contact in BlockSet must block even in shadow form")
+		}
+	})
+
+	// 7. Read-only (thinking block) shadow redact still fails closed, and
+	// the nil-session variant of case 1 blocks too.
+	t.Run("readonly_shadow_redact_fails_closed", func(t *testing.T) {
+		payload := []byte(`{"model":"claude","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Reach jane.real@acme.io \u2014 again jane.real%40acme.io end","signature":"sig_x"}]}]}`)
+		_, res, err := InspectAndSanitize(payload, eng, shadowTestOptions(newSess(), true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.BlockFindings) == 0 {
+			t.Fatalf("shadow pii_contact inside a read-only thinking block must fail closed")
+		}
+	})
+	t.Run("nil_session_shadow_redact_fails_closed", func(t *testing.T) {
+		opts := shadowTestOptions(nil, true)
+		_, res, err := InspectAndSanitize(contentPayload(t, "Reach jane.real@acme.io \u2014 again jane.real%40acme.io end"), eng, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.BlockFindings) == 0 {
+			t.Fatalf("shadow pii_contact with no session must fail closed")
+		}
+	})
 }

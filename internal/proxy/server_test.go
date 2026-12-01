@@ -767,3 +767,100 @@ func TestAutoModeDiversionAndResponsesTranslation(t *testing.T) {
 		t.Fatalf("auto secret block failed: code=%d cloud=%d local=%d", rec3.Code, cloudHits, localHits)
 	}
 }
+
+// TestShadowExcessRedactDivertAndSecretBlock covers the approved split
+// end-to-end: encoded/excess non-secret findings redact-and-proceed (cloud)
+// or divert (local, where configured); encoded secrets still 403.
+func TestShadowExcessRedactDivertAndSecretBlock(t *testing.T) {
+	cloudHits := 0
+	var lastCloudBody string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cloudHits++
+		b, _ := io.ReadAll(r.Body)
+		lastCloudBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer cloud.Close()
+
+	localHits := 0
+	var lastLocalBody string
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localHits++
+		b, _ := io.ReadAll(r.Body)
+		lastLocalBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer local.Close()
+
+	srv := newTestServer(t, cloud.URL, local.URL, "")
+	post := func(workflow, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/"+workflow+"/openai/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	msgBody := func(content string) string {
+		raw, _ := json.Marshal(map[string]any{
+			"model":    "gpt-5",
+			"messages": []any{map[string]any{"role": "user", "content": content}},
+		})
+		return string(raw)
+	}
+
+	// 8. coding (auto): plain + percent-encoded email -> 200 from cloud,
+	// sanitized: neither the plain nor the encoded form reaches upstream.
+	rec := post("coding", msgBody("Reach jane.real@acme.io \u2014 again jane.real%40acme.io end"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("encoded pii_contact: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cloudHits != 1 || localHits != 0 {
+		t.Fatalf("encoded pii_contact: expected cloud=1 local=0, got cloud=%d local=%d", cloudHits, localHits)
+	}
+	for _, bad := range []string{"jane.real@acme.io", "jane.real%40acme.io", "%40acme.io"} {
+		if strings.Contains(lastCloudBody, bad) {
+			t.Fatalf("encoded pii_contact: %q leaked to cloud: %s", bad, lastCloudBody)
+		}
+	}
+
+	// 9. coding (auto): shadow-only (zero-width) SSN -> diverted to local
+	// with the original obfuscated string; cloud never sees it.
+	zwSSN := "412\u200b-34\u2060-5678"
+	rec = post("coding", msgBody("Check SSN "+zwSSN+" please"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("shadow SSN: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if localHits != 1 || cloudHits != 1 {
+		t.Fatalf("shadow SSN: expected local=1 cloud=1, got local=%d cloud=%d", localHits, cloudHits)
+	}
+	if !strings.Contains(lastLocalBody, zwSSN) {
+		t.Fatalf("shadow SSN: local backend must receive the original body, got %s", lastLocalBody)
+	}
+
+	// 10. coding (auto): percent-encoded secret -> 403, neither upstream hit.
+	rec = post("coding", msgBody("100% done key=sk%5Flive%5F"+"99a8b7c6d5e4f3a2b1c0d9e8f7"))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("encoded secret: expected 403, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cloudHits != 1 || localHits != 1 {
+		t.Fatalf("encoded secret: an upstream was hit (cloud=%d local=%d)", cloudHits, localHits)
+	}
+
+	// 11. personal-cloud (cloud_gated, no divert configured): shadow-only
+	// SSN -> 200 from cloud, redacted; no plain/zero-width/normalized SSN
+	// form reaches upstream.
+	rec = post("personal-cloud", msgBody("Check SSN "+zwSSN+" please"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cloud_gated shadow SSN: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if cloudHits != 2 || localHits != 1 {
+		t.Fatalf("cloud_gated shadow SSN: expected cloud=2 local=1, got cloud=%d local=%d", cloudHits, localHits)
+	}
+	for _, bad := range []string{"412-34-5678", zwSSN, "412\u200b", "5678"} {
+		if strings.Contains(lastCloudBody, bad) {
+			t.Fatalf("cloud_gated shadow SSN: %q leaked to cloud: %s", bad, lastCloudBody)
+		}
+	}
+}

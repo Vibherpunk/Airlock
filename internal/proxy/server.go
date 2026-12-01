@@ -423,6 +423,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		opts := schema.Options{
 			BlockSet:  blockSet,
 			RedactSet: redactSet,
+			DivertSet: divertSet,
 			Session:   sess,
 		}
 		sanitized, res, err := schema.InspectAndSanitize(rawBody, reqEng, opts)
@@ -446,6 +447,18 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			shouldDivert := res.HasMultimodal && !wf.AllowMultimodal
 			if !shouldDivert {
 				for cat := range res.RedactedCategories {
+					if divertSet[cat] {
+						shouldDivert = true
+						break
+					}
+				}
+			}
+			if !shouldDivert {
+				// Shadow findings in divert categories: the walker could not
+				// redact them (no span), so it recorded a divert signal
+				// instead of blocking. Re-check against this handler's own
+				// divertSet so the proxy stays the policy authority.
+				for cat := range res.DivertCategories {
 					if divertSet[cat] {
 						shouldDivert = true
 						break

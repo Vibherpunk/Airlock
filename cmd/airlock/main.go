@@ -443,6 +443,44 @@ func museContributorEnabled(path string) (bool, bool) {
 	return *s.ContributorModeEnabled, true
 }
 
+// hermesConfigCandidates lists where a Hermes config may live on this host:
+// a plain ~/.hermes install, or Murmur's bundled Hermes on an Umbrel Dell,
+// whose data dir is bind-mounted into the hermes container.
+func hermesConfigCandidates(home string) []string {
+	return []string{
+		filepath.Join(home, ".hermes", "config.yaml"),
+		filepath.Join(home, "umbrel", "app-data", "murmur", "data", "hermes", "config.yaml"),
+	}
+}
+
+// directRelayBaseURLs returns base_url values in a Hermes config that point
+// straight at the CLIProxyAPI relay port or the Meta API instead of through
+// the Airlock gate on listenAddr. Only the URL text is returned, never any
+// key material that may sit beside it in the same file.
+func directRelayBaseURLs(path string, listenAddr string) ([]string, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	gate := "http://" + listenAddr
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "base_url:") {
+			continue
+		}
+		value := strings.TrimSpace(strings.TrimPrefix(trimmed, "base_url:"))
+		value = strings.Trim(value, "\"'")
+		if value == "" || strings.HasPrefix(value, gate) {
+			continue
+		}
+		if strings.Contains(value, ":8317/") || strings.HasSuffix(value, ":8317") || strings.Contains(value, "api.meta.ai") {
+			out = append(out, value)
+		}
+	}
+	return out, true
+}
+
 func museGateBaseURL(workflow string, mode config.Mode, listen string) string {
 	provider := "cliproxy"
 	if mode == config.ModeLocalOnly {
@@ -647,6 +685,16 @@ func cmdDoctor(args []string) error {
 	}
 	if on, found := museContributorEnabled(museSettingsPath()); found && on {
 		fmt.Printf("  Bypass warning:  Muse settings have contributor_mode_enabled=true — unwrapped muse runs pass the Meta provider unproxied and training-eligible; use `airlock wrap muse` (forces contributor off and routes through the gate) or turn Contributor mode off in muse /settings\n")
+	}
+	home, _ := os.UserHomeDir()
+	for _, cfg := range hermesConfigCandidates(home) {
+		urls, found := directRelayBaseURLs(cfg, p.ListenAddr)
+		if !found {
+			continue
+		}
+		for _, u := range urls {
+			fmt.Printf("  Bypass warning:  Hermes config %s points base_url straight at %s — that traffic reaches the relay/Meta without passing Airlock; route it via http://%s/h/hermes/w/<workflow>/cliproxy instead\n", cfg, u, p.ListenAddr)
+		}
 	}
 
 	out, err := exec.Command("/sbin/pfctl", "-s", "info").CombinedOutput()

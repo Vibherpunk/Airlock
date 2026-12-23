@@ -187,6 +187,39 @@ func TestMuseContributorEnabledReadsSettings(t *testing.T) {
 	}
 }
 
+// Intent (SCR-2223 Dell leg): doctor must warn loudly when a Hermes config
+// points base_url straight at the relay instead of through the gate.
+func TestDirectRelayBaseURLsFlagsHermesBypass(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	// Shape read from Murmur's live Hermes config on the Dell Umbrel.
+	live := "model:\n  provider: 100-75-91-86-8788\n  base_url: http://100.75.91.86:8317/v1\n  model: muse-spark-1.3-contributor\nproviders:\n  - name: api.meta.ai\n    base_url: https://api.meta.ai/v1\n"
+	if err := os.WriteFile(path, []byte(live), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	urls, found := directRelayBaseURLs(path, "127.0.0.1:8440")
+	if !found {
+		t.Fatal("expected config to be found")
+	}
+	if len(urls) != 2 || urls[0] != "http://100.75.91.86:8317/v1" || urls[1] != "https://api.meta.ai/v1" {
+		t.Fatalf("expected both direct routes flagged, got %v", urls)
+	}
+	gated := "model:\n  base_url: http://127.0.0.1:8440/h/hermes/w/coding/cliproxy/v1\n"
+	if err := os.WriteFile(path, []byte(gated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if urls, found := directRelayBaseURLs(path, "127.0.0.1:8440"); !found || len(urls) != 0 {
+		t.Fatalf("gate-routed config must not be flagged, got %v found=%v", urls, found)
+	}
+	if _, found := directRelayBaseURLs(filepath.Join(dir, "missing.yaml"), "127.0.0.1:8440"); found {
+		t.Fatal("missing config must report not-found")
+	}
+	candidates := hermesConfigCandidates("/home/umbrel")
+	if len(candidates) != 2 || !strings.HasSuffix(candidates[1], "umbrel/app-data/murmur/data/hermes/config.yaml") {
+		t.Fatalf("Murmur Umbrel Hermes config path missing from candidates: %v", candidates)
+	}
+}
+
 // Review follow-up: fail-closed rejection must not depend on the Muse
 // settings file being readable (contributorEnabled=false is the unreadable case).
 func TestBuildMuseWrapArgsRejectsEvenWhenSettingsUnreadable(t *testing.T) {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Airlock loopback egress gate (Dell Umbrel)
+After=network-online.target
+
+[Service]
+ExecStartPre=/home/umbrel/airlock/deploy/start-gate.sh
+ExecStart=/home/umbrel/airlock/bin/airlock serve --config /home/umbrel/airlock/policy.json
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

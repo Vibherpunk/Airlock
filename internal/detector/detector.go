@@ -12,17 +12,17 @@ import (
 
 // Category groups findings for policy decisions.
 const (
-	CatSecret     = "secret"
-	CatSecretHeuristic     = "secret_heuristic"
-	CatSecretAssignment     = "secret_assignment"
-	CatIdentity   = "identity"
-	CatFinance    = "finance"
-	CatFinanceCard    = "finance_card"
-	CatFinanceAccount    = "finance_account"
-	CatHealth     = "health"
-	CatPIIContact = "pii_contact"
-	CatEntity     = "entity"
-	CatPath       = "path"
+	CatSecret           = "secret"
+	CatSecretHeuristic  = "secret_heuristic"
+	CatSecretAssignment = "secret_assignment"
+	CatIdentity         = "identity"
+	CatFinance          = "finance"
+	CatFinanceCard      = "finance_card"
+	CatFinanceAccount   = "finance_account"
+	CatHealth           = "health"
+	CatPIIContact       = "pii_contact"
+	CatEntity           = "entity"
+	CatPath             = "path"
 )
 
 // Finding describes one detected sensitive span in text.
@@ -56,6 +56,7 @@ func NewEngine(entities []config.CustomEntity, sensitivePaths []string) *Engine 
 	rules := make([]regexRule, 0, 64)
 	rules = append(rules, secretRules()...)
 	rules = append(rules, identityRules()...)
+	rules = append(rules, personNameRules()...)
 	rules = append(rules, financeRules()...)
 	rules = append(rules, healthRules()...)
 

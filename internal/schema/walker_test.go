@@ -12,7 +12,7 @@ import (
 	"github.com/Vibherpunk/airlock/internal/vault"
 )
 
-func TestAnthropicThinkingSignatureUntouchedAndNestedToolNameScanned(t *testing.T) {
+func TestAnthropicThinkingScrubbedSignatureDroppedAndNestedToolNameScanned(t *testing.T) {
 	eng := detector.NewEngine([]config.CustomEntity{
 		{Value: "Acme Holdings LLC", Category: "entity", Action: "redact"},
 	}, nil)
@@ -63,8 +63,11 @@ func TestAnthropicThinkingSignatureUntouchedAndNestedToolNameScanned(t *testing.
 	_ = json.Unmarshal(out, &parsed)
 	blocks := parsed["messages"].([]any)[0].(map[string]any)["content"].([]any)
 	thinking := blocks[0].(map[string]any)
-	if thinking["thinking"] != "Internal note mentioning Acme Holdings LLC" || thinking["signature"] != "sig_cryptographic_abc123" {
-		t.Fatalf("thinking block was mutated! %+v", thinking)
+	if strings.Contains(thinking["thinking"].(string), "Acme Holdings LLC") {
+		t.Fatalf("thinking block was forwarded raw! %+v", thinking)
+	}
+	if _, hasSig := thinking["signature"]; hasSig {
+		t.Fatalf("mutated thinking block must drop its now-invalid signature: %+v", thinking)
 	}
 	toolUse := blocks[1].(map[string]any)
 	if toolUse["name"] != "lookup_vendor" {
@@ -432,16 +435,20 @@ func TestShadowFindingsDegradeExceptSecrets(t *testing.T) {
 		}
 	})
 
-	// 7. Read-only (thinking block) shadow redact still fails closed, and
-	// the nil-session variant of case 1 blocks too.
-	t.Run("readonly_shadow_redact_fails_closed", func(t *testing.T) {
+	// 7. Thinking blocks are scrubbed like text (round 2): shadow redact
+	// degrades to whole-value redaction and drops the signature; the
+	// nil-session variant of case 1 still blocks.
+	t.Run("thinking_shadow_redacts_and_drops_signature", func(t *testing.T) {
 		payload := []byte(`{"model":"claude","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Reach jane.real@acme.io \u2014 again jane.real%40acme.io end","signature":"sig_x"}]}]}`)
-		_, res, err := InspectAndSanitize(payload, eng, shadowTestOptions(newSess(), true))
+		out, res, err := InspectAndSanitize(payload, eng, shadowTestOptions(newSess(), true))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.BlockFindings) == 0 {
-			t.Fatalf("shadow pii_contact inside a read-only thinking block must fail closed")
+		if len(res.BlockFindings) != 0 {
+			t.Fatalf("shadow pii_contact inside thinking must redact, not block: %+v", res.BlockFindings)
+		}
+		if strings.Contains(string(out), "jane.real") || strings.Contains(string(out), "sig_x") {
+			t.Fatalf("thinking forwarded raw or signature kept after mutation: %s", out)
 		}
 	})
 	t.Run("nil_session_shadow_redact_fails_closed", func(t *testing.T) {

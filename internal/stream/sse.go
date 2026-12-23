@@ -239,6 +239,29 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 				}
 			}
 		}
+		for _, rk := range []string{"reasoning_content", "reasoning"} {
+			rkey := fmt.Sprintf("openai:reasoning:%d:%s", choiceIdx, rk)
+			if r, ok := st.channels[rkey]; ok {
+				if rem := r.Flush(); rem != "" {
+					evt := map[string]any{
+						"id":      fallbackStr(st.lastOpenAIID, "chatcmpl-airlock"),
+						"object":  "chat.completion.chunk",
+						"created": fallbackAny(st.lastOpenAICreated, 0),
+						"model":   st.lastOpenAIModel,
+						"choices": []any{
+							map[string]any{
+								"index": choiceIdx,
+								"delta": map[string]any{rk: rem},
+							},
+						},
+					}
+					b, _ := marshalCompact(evt)
+					if err := writeBlock(nil, string(b)); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		// Flush all tool call argument deltas for this choice in deterministic order.
 		prefix := fmt.Sprintf("openai:tool:%d:", choiceIdx)
 		var toolKeys []string
@@ -287,6 +310,12 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 			if strings.HasPrefix(k, "openai:content:") {
 				idx, _ := strconv.Atoi(strings.TrimPrefix(k, "openai:content:"))
 				choiceSet[idx] = true
+			} else if strings.HasPrefix(k, "openai:reasoning:") {
+				rest := strings.TrimPrefix(k, "openai:reasoning:")
+				if cStr, _, ok := strings.Cut(rest, ":"); ok {
+					idx, _ := strconv.Atoi(cStr)
+					choiceSet[idx] = true
+				}
 			} else if strings.HasPrefix(k, "openai:tool:") {
 				rest := strings.TrimPrefix(k, "openai:tool:")
 				if cStr, _, ok := strings.Cut(rest, ":"); ok {
@@ -323,6 +352,20 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 				}
 			}
 		}
+		thkey := fmt.Sprintf("anthropic:thinking:%d", blockIdx)
+		if r, ok := st.channels[thkey]; ok {
+			if rem := r.Flush(); rem != "" {
+				evt := map[string]any{
+					"type":  "content_block_delta",
+					"index": blockIdx,
+					"delta": map[string]any{"type": "thinking_delta", "thinking": rem},
+				}
+				b, _ := marshalCompact(evt)
+				if err := writeBlock([]string{"event: content_block_delta"}, string(b)); err != nil {
+					return err
+				}
+			}
+		}
 		jkey := fmt.Sprintf("anthropic:tool:%d", blockIdx)
 		if r, ok := st.channels[jkey]; ok {
 			if rem := r.Flush(); rem != "" {
@@ -345,6 +388,9 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 		for k := range st.channels {
 			if strings.HasPrefix(k, "anthropic:text:") {
 				idx, _ := strconv.Atoi(strings.TrimPrefix(k, "anthropic:text:"))
+				seen[idx] = true
+			} else if strings.HasPrefix(k, "anthropic:thinking:") {
+				idx, _ := strconv.Atoi(strings.TrimPrefix(k, "anthropic:thinking:"))
 				seen[idx] = true
 			} else if strings.HasPrefix(k, "anthropic:tool:") {
 				idx, _ := strconv.Atoi(strings.TrimPrefix(k, "anthropic:tool:"))
@@ -374,6 +420,17 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 				}
 			}
 		}
+		for _, rt := range []string{"response.reasoning_summary_text.delta", "response.reasoning_text.delta"} {
+			if r, ok := st.channels["openai:responses:reasoning:"+rt]; ok {
+				if rem := r.Flush(); rem != "" {
+					evt := map[string]any{"type": rt, "delta": rem}
+					b, _ := marshalCompact(evt)
+					if err := writeBlock([]string{"event: " + rt}, string(b)); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		if r, ok := st.channels["openai:responses:args"]; ok {
 			if rem := r.Flush(); rem != "" {
 				evt := map[string]any{"type": "response.function_call_arguments.delta", "delta": rem}
@@ -387,6 +444,25 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 	}
 
 	flushGemini := func() error {
+		if r, ok := st.channels["gemini:thought"]; ok {
+			if rem := r.Flush(); rem != "" {
+				evt := map[string]any{
+					"candidates": []any{
+						map[string]any{
+							"index": 0,
+							"content": map[string]any{
+								"role":  "model",
+								"parts": []any{map[string]any{"text": rem, "thought": true}},
+							},
+						},
+					},
+				}
+				b, _ := marshalCompact(evt)
+				if err := writeBlock(nil, string(b)); err != nil {
+					return err
+				}
+			}
+		}
 		if r, ok := st.channels["gemini:text"]; ok {
 			if rem := r.Flush(); rem != "" {
 				evt := map[string]any{
@@ -457,7 +533,7 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 				if err := flushAllAnthropic(); err != nil {
 					return err
 				}
-			case "response.output_text.done", "response.function_call_arguments.done", "response.content_part.done", "response.output_item.done", "response.completed", "response.incomplete":
+			case "response.output_text.done", "response.function_call_arguments.done", "response.reasoning_summary_text.done", "response.reasoning_text.done", "response.content_part.done", "response.output_item.done", "response.completed", "response.incomplete":
 				if err := flushResponses(); err != nil {
 					return err
 				}
@@ -577,6 +653,15 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 					mutated = true
 				}
 			}
+			for _, rk := range []string{"reasoning_content", "reasoning"} {
+				if txt, ok := delta[rk].(string); ok && txt != "" {
+					out := st.get(fmt.Sprintf("openai:reasoning:%d:%s", cIdx, rk), false).Push(txt)
+					if out != txt {
+						delta[rk] = out
+						mutated = true
+					}
+				}
+			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
 				for pos, tc := range tcs {
 					tcm, ok := tc.(map[string]any)
@@ -601,7 +686,7 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 		}
 	}
 
-	// 2. Anthropic Messages streaming (skips thinking_delta and signature_delta!)
+	// 2. Anthropic Messages streaming (thinking_delta rehydrates; signature_delta is opaque)
 	if delta, ok := obj["delta"].(map[string]any); ok {
 		bIdx := intFromAny(obj["index"], 0)
 		dt, _ := delta["type"].(string)
@@ -611,6 +696,14 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 				out := st.get(fmt.Sprintf("anthropic:text:%d", bIdx), false).Push(txt)
 				if out != txt {
 					delta["text"] = out
+					mutated = true
+				}
+			}
+		case "thinking_delta":
+			if txt, ok := delta["thinking"].(string); ok && txt != "" {
+				out := st.get(fmt.Sprintf("anthropic:thinking:%d", bIdx), false).Push(txt)
+				if out != txt {
+					delta["thinking"] = out
 					mutated = true
 				}
 			}
@@ -633,6 +726,21 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 				out := st.get("openai:responses:text", false).Push(txt)
 				if out != txt {
 					obj["delta"] = out
+					mutated = true
+				}
+			}
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+			if txt, ok := obj["delta"].(string); ok && txt != "" {
+				out := st.get("openai:responses:reasoning:"+t, false).Push(txt)
+				if out != txt {
+					obj["delta"] = out
+					mutated = true
+				}
+			}
+		case "response.reasoning_summary_text.done", "response.reasoning_text.done":
+			if txt, ok := obj["text"].(string); ok && st.sess != nil && st.sess.HasTokens() {
+				if rehyd := st.sess.Rehydrate(txt); rehyd != txt {
+					obj["text"] = rehyd
 					mutated = true
 				}
 			}
@@ -706,7 +814,11 @@ func (st *sseState) rehydrateEventObject(obj map[string]any) bool {
 					continue
 				}
 				if txt, ok := pm["text"].(string); ok && txt != "" {
-					out := st.get("gemini:text", false).Push(txt)
+					chanKey := "gemini:text"
+					if thought, _ := pm["thought"].(bool); thought {
+						chanKey = "gemini:thought"
+					}
+					out := st.get(chanKey, false).Push(txt)
 					if out != txt {
 						pm["text"] = out
 						mutated = true

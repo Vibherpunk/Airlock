@@ -42,19 +42,19 @@ type Options struct {
 }
 
 var immutableProtocolKeys = map[string]bool{
-	"model":           true,
-	"role":            true,
-	"type":            true,
-	"tool_call_id":    true,
-	"tool_use_id":     true,
-	"call_id":         true,
-	"finish_reason":   true,
-	"stop_reason":     true,
-	"signature":       true,
-	"thinking":        true,
-	"cache_control":   true,
-	"response_format": true,
-	"encoding_format": true,
+	"model":             true,
+	"role":              true,
+	"type":              true,
+	"tool_call_id":      true,
+	"tool_use_id":       true,
+	"call_id":           true,
+	"finish_reason":     true,
+	"stop_reason":       true,
+	"signature":         true,
+	"encrypted_content": true,
+	"cache_control":     true,
+	"response_format":   true,
+	"encoding_format":   true,
 }
 
 // InspectAndSanitize strictly parses JSON (rejecting duplicate object keys and trailing garbage,
@@ -83,9 +83,10 @@ func InspectAndSanitize(rawJSON []byte, eng *detector.Engine, opts Options) ([]b
 	return out, res, nil
 }
 
-// RehydrateJSON recursively restores AIRLOCK_* tokens inside string values (and inside
-// JSON-encoded tool `arguments` strings) of a JSON response, preserving signed thinking blocks
-// and 64-bit integer precision.
+// RehydrateJSON recursively restores AIRLOCK_* tokens inside string values, object keys,
+// and JSON-encoded tool `arguments` strings of a JSON response (thinking/reasoning text
+// included; signature/encrypted_content are opaque and untouched), preserving 64-bit
+// integer precision.
 func RehydrateJSON(rawJSON []byte, sess *vault.Session) ([]byte, error) {
 	if sess == nil || !sess.HasTokens() {
 		return rawJSON, nil
@@ -103,11 +104,11 @@ func RehydrateJSON(rawJSON []byte, sess *vault.Session) ([]byte, error) {
 func rehydrateNode(node any, parentKey string, insideThinking bool, insideUserData bool, sess *vault.Session) any {
 	switch v := node.(type) {
 	case string:
-		if insideThinking || (!insideUserData && (parentKey == "signature" || parentKey == "thinking")) {
+		// Signed/opaque fields never carry vault tokens; thinking/reasoning
+		// text does (it was scrubbed on egress) and rehydrates like text.
+		if parentKey == "signature" || parentKey == "encrypted_content" {
 			return v
 		}
-		// If this is a JSON-encoded string (e.g. OpenAI tool_calls[].function.arguments),
-		// parse inner JSON, rehydrate its strings, and re-marshal so quotes/newlines never corrupt inner JSON!
 		if parentKey == "arguments" {
 			if inner, err := RehydrateJSON([]byte(v), sess); err == nil {
 				return string(inner)
@@ -121,17 +122,17 @@ func rehydrateNode(node any, parentKey string, insideThinking bool, insideUserDa
 		}
 		return v
 	case map[string]any:
-		isThinking := insideThinking
-		if !insideUserData {
-			if t, ok := v["type"].(string); ok && (t == "thinking" || t == "redacted_thinking") {
-				isThinking = true
-			}
-		}
+		out := make(map[string]any, len(v))
 		for k, val := range v {
 			childUser := insideUserData || k == "input" || k == "args" || k == "arguments" || k == "response"
-			v[k] = rehydrateNode(val, k, isThinking, childUser, sess)
+			// Keys renamed on egress (jane_public -> AIRLOCK_PERSON_01) restore here.
+			newKey := sess.Rehydrate(k)
+			if _, exists := out[newKey]; exists && newKey != k {
+				newKey = k
+			}
+			out[newKey] = rehydrateNode(val, k, insideThinking, childUser, sess)
 		}
-		return v
+		return out
 	default:
 		return node
 	}
@@ -206,14 +207,16 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 	case map[string]any:
 		detectMultimodal(v, res)
 
-		// ONLY treat real top-level/content-block Anthropic thinking objects as read-only.
-		// Never let an arbitrary user-data key named "signature" disable redaction!
-		nodeReadOnly := readOnly
-		if !insideUserData {
-			if t, ok := v["type"].(string); ok && (t == "thinking" || t == "redacted_thinking") {
-				nodeReadOnly = true
-			}
-		}
+		// Thinking/reasoning/tool blocks are scrubbed like every other content
+		// type (round 2): no read-only exemption for thinking text. Only the
+		// cryptographic signature and opaque encrypted payloads stay untouched,
+		// and a signature whose block was mutated is dropped rather than
+		// forwarded invalid. redacted_thinking.data is provider-encrypted
+		// (no plaintext to scrub); it is still secret-scanned.
+		blockType, _ := v["type"].(string)
+		isThinkingBlock := !insideUserData && (blockType == "thinking" || blockType == "redacted_thinking")
+		origThinking, _ := v["thinking"].(string)
+		origText, _ := v["text"].(string)
 
 		isToolSchemaDef := parentKey == "tools" || parentKey == "function" ||
 			parentKey == "functionCall" || parentKey == "functionResponse" || parentKey == "functionDeclarations"
@@ -226,12 +229,17 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 		sort.Strings(keys)
 
 		for _, k := range keys {
-			val := v[k]
+			val, present := v[k]
+			if !present {
+				continue
+			}
 
-			// Always scan object keys themselves for sensitive leaks (e.g. {"412-34-5678": true}).
-			scanReadOnlyForSensitive(k, eng, opts, res)
+			// Keys are scrubbed too: a key containing PII (jane_public,
+			// janePublic, an email) is renamed to its vault token and restored
+			// on rehydration; block-category keys still fail closed.
+			newKey := processKey(k, eng, opts, res)
 
-			childReadOnly := nodeReadOnly
+			childReadOnly := readOnly
 			childUserData := insideUserData
 			if k == "input" || k == "args" || k == "arguments" || k == "response" || k == "metadata" {
 				childUserData = true
@@ -245,8 +253,40 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 					childReadOnly = true
 				}
 			}
+			if isThinkingBlock && blockType == "redacted_thinking" && k == "data" {
+				childReadOnly = true
+			}
 
-			v[k] = walkNode(val, k, childReadOnly, childUserData, eng, opts, res)
+			walked := walkNode(val, k, childReadOnly, childUserData, eng, opts, res)
+			if newKey != k {
+				delete(v, k)
+				candidate := newKey
+				for i := 2; ; i++ {
+					if _, exists := v[candidate]; !exists {
+						break
+					}
+					candidate = newKey + "_" + string(rune('0'+i))
+					if i > 9 {
+						candidate = newKey + "_x"
+						break
+					}
+				}
+				v[candidate] = walked
+				res.Mutated = true
+			} else {
+				v[k] = walked
+			}
+		}
+
+		if isThinkingBlock {
+			newThinking, _ := v["thinking"].(string)
+			newText, _ := v["text"].(string)
+			if newThinking != origThinking || newText != origText {
+				if _, hasSig := v["signature"]; hasSig {
+					delete(v, "signature")
+					res.Mutated = true
+				}
+			}
 		}
 		return v
 
@@ -360,9 +400,11 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 			case actionBlock:
 				res.BlockFindings = append(res.BlockFindings, f)
 			case actionDivert, actionShadowRedact:
-				noteShadow(f, act)
+				if !readOnly {
+					noteShadow(f, act)
+				}
 			case actionRedact:
-				if ctxRedactCat == "" {
+				if !readOnly && ctxRedactCat == "" {
 					ctxRedactCat, ctxRedactRule = f.Category, f.RuleID
 				}
 			}
@@ -459,15 +501,57 @@ func scanReadOnlyForBlocks(s string, eng *detector.Engine, opts Options, res *Wa
 	}
 }
 
-func scanReadOnlyForSensitive(s string, eng *detector.Engine, opts Options, res *WalkResult) {
-	if s == "" || (len(opts.BlockSet) == 0 && len(opts.RedactSet) == 0) {
-		return
+// processKey scrubs an object key. Block-category content fails closed;
+// redact-category spans are renamed to vault tokens (restored by
+// RehydrateJSON); shadow-only redact content fails closed because there is
+// no span to rename. Protocol keys still get the block scan.
+func processKey(k string, eng *detector.Engine, opts Options, res *WalkResult) string {
+	if k == "" || (len(opts.BlockSet) == 0 && len(opts.RedactSet) == 0) {
+		return k
 	}
-	for _, f := range eng.Scan(s) {
-		if opts.BlockSet[f.Category] || opts.RedactSet[f.Category] {
+	var redact []detector.Finding
+	for _, f := range eng.Scan(k) {
+		switch act := classifyFinding(f, opts); act {
+		case actionBlock:
 			res.BlockFindings = append(res.BlockFindings, f)
+		case actionDivert, actionShadowRedact:
+			// No span / divert semantics for a key: fail closed.
+			res.BlockFindings = append(res.BlockFindings, f)
+		case actionRedact:
+			redact = append(redact, f)
 		}
 	}
+	if len(res.BlockFindings) > 0 || len(redact) == 0 {
+		if opts.Session != nil && len(opts.RedactSet) > 0 {
+			if replaced := opts.Session.ReplaceKnown(k); replaced != k {
+				return replaced
+			}
+		}
+		return k
+	}
+	if opts.Session == nil {
+		for _, f := range redact {
+			res.BlockFindings = append(res.BlockFindings, f)
+		}
+		return k
+	}
+	merged := detector.MergeNonOverlappingSpans(redact, k)
+	var b strings.Builder
+	cursor := 0
+	for _, f := range merged {
+		if f.Start < cursor || f.End > len(k) {
+			continue
+		}
+		b.WriteString(k[cursor:f.Start])
+		b.WriteString(opts.Session.GetOrCreate(f.Category, f.Value))
+		cursor = f.End
+		res.RedactedCount++
+		res.RedactedRules[f.RuleID]++
+		res.RedactedCategories[f.Category]++
+		res.Mutated = true
+	}
+	b.WriteString(k[cursor:])
+	return b.String()
 }
 
 func detectMultimodal(m map[string]any, res *WalkResult) {

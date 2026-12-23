@@ -98,7 +98,7 @@ flowchart TD
     L3{"Local oMLX reachable on\npinned loopback IP:port?"}
     C1{"Strict JSON + headers + query + path\nfree of blocked categories & media?"}
     C2{"Mode == cloud_gated?"}
-    RED["Redact PII, entities, paths, identity, health,\nfinance, heuristic/env secrets (skip signed thinking)"]
+    RED["Redact PII, entities, paths, identity, health,\nfinance, heuristic/env secrets (all content types; drop signature if thinking mutated)"]
     GO_LOC["Strip cloud auth headers;\nrewrite model when diverting\nfrom cloud provider or override set"]
     GO_CLD["Forward canonical JSON to cloud\n(CheckRedirect disabled)\nRehydrate SSE or JSON responses"]
     ERR403["HTTP 403 Blocked"]
@@ -136,9 +136,9 @@ Multiplying `$`-prefixed numbers by a session scalar inside an HTTP proxy leaks 
 
 `InspectAndSanitize` rejects duplicate JSON keys at the top level and preserves 64-bit integers with `json.Number`. It scans object keys, numeric values, and `key=value` pairs for hard-block categories (catching `{"aws_secret_access_key": "..."}`, `{"mrn": "99482104"}`, and `{"resourceType": "Patient"}`), and parses stringified JSON inside OpenAI `tool_calls[].function.arguments`. Shadow scans (Unicode `Cf` stripping, lossy `%XX` decoding, and base64 decoding up to the first and last 64 KiB of large blobs) trigger hard-block rules; obfuscated redact-category strings (`pii_contact`, `entity`, `path`, `identity`, `health`, `finance`, `finance_card`, `finance_account`, `secret_heuristic`, `secret_assignment`) are not redacted via shadow offsets.
 
-### Read-only Anthropic thinking blocks
+### Thinking, reasoning, and tool blocks are scrubbed like text
 
-Airlock scans `thinking` and `redacted_thinking` blocks for hard-block leaks without mutating or rehydrating them, keeping cryptographic signatures valid across turns. Arbitrary user-data keys named `"signature"` inside tool arguments do not trigger this exemption.
+Airlock reversibly sanitizes every message content type — text, `thinking`, reasoning summaries/`reasoning_content`, `tool_use` input, `tool_result`, function-call arguments/output, and Gemini thought/function parts — plus object keys containing PII (renamed to vault tokens and restored on rehydration). If a thinking block is mutated, its now-invalid cryptographic `signature` is dropped rather than forwarded; unmutated thinking keeps its signature. `redacted_thinking.data` and `encrypted_content` are provider-encrypted opaque payloads with no plaintext to scrub; they are still secret-scanned. Person names are masked across case, reversed, hyphenated, accented, Mc/Mac/O'Brien, middle-name/initial, whitespace-split, labeled-single, and snake_case/camelCase-key forms, with an accounting/business stoplist (Accounts Payable, General Ledger, …) against false positives; bare DOB, dotted/bare SSN, bare/dotted phone, lowercase addresses, and PO Boxes are masked too. Secrets remain hard-blocked in every block type.
 
 ### Event-block SSE & fuzzy rehydration
 

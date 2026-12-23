@@ -401,12 +401,95 @@ func cmdWrap(args []string) error {
 	if err != nil {
 		return err
 	}
+	if harness == "muse" && filepath.Base(cmdArgs[0]) == "muse" {
+		contributor, _ := museContributorEnabled(museSettingsPath())
+		wrapped, err := buildMuseWrapArgs(cmdArgs, workflow, wf.Mode, listen, contributor)
+		if err != nil {
+			return err
+		}
+		if contributor {
+			fmt.Fprintf(os.Stderr, "airlock: WARNING muse settings have contributor_mode_enabled=true; forcing --contributor-mode off and routing the Meta provider through Airlock for this run (content that still reaches Meta under contributor mode elsewhere remains training-eligible)\n")
+		}
+		cmdArgs = wrapped
+	}
 	bin, err := exec.LookPath(cmdArgs[0])
 	if err != nil {
 		return err
 	}
 	env := mergeEnvReplacing(os.Environ(), overrides, unsetKeys)
 	return syscall.Exec(bin, cmdArgs, env)
+}
+
+// museSettingsPath returns the Muse settings file read for fail-closed checks.
+func museSettingsPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "muse", "settings.json")
+}
+
+// museContributorEnabled reports whether contributor_mode_enabled is true in the
+// Muse settings file. A missing or unreadable file reports false: the per-run
+// --contributor-mode off injected by wrap is the fail-closed backstop.
+func museContributorEnabled(path string) (bool, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	var s struct {
+		ContributorModeEnabled *bool `json:"contributor_mode_enabled"`
+	}
+	if err := json.Unmarshal(data, &s); err != nil || s.ContributorModeEnabled == nil {
+		return false, false
+	}
+	return *s.ContributorModeEnabled, true
+}
+
+func museGateBaseURL(workflow string, mode config.Mode, listen string) string {
+	provider := "cliproxy"
+	if mode == config.ModeLocalOnly {
+		provider = "local"
+	}
+	return fmt.Sprintf("http://%s/h/muse/w/%s/%s", listen, workflow, provider)
+}
+
+// buildMuseWrapArgs fails closed on a Muse invocation that would reach Meta
+// unproxied or with contributor mode on, and otherwise injects the Airlock
+// Meta base-url route plus a per-run contributor-mode off. Muse has no Meta
+// base-url env var; --base-url is the CLI's own override for its Meta provider.
+func buildMuseWrapArgs(cmdArgs []string, workflow string, mode config.Mode, listen string, contributorEnabled bool) ([]string, error) {
+	gate := museGateBaseURL(workflow, mode, listen)
+	out := append([]string{}, cmdArgs...)
+	hasBaseURL, hasContributor := false, false
+	for i := 0; i < len(cmdArgs); i++ {
+		a := cmdArgs[i]
+		val := ""
+		if strings.HasPrefix(a, "--contributor-mode=") || strings.HasPrefix(a, "--base-url=") {
+			_, val, _ = strings.Cut(a, "=")
+		} else if (a == "--contributor-mode" || a == "--base-url") && i+1 < len(cmdArgs) {
+			val = cmdArgs[i+1]
+		} else {
+			continue
+		}
+		if strings.HasPrefix(a, "--contributor-mode") {
+			hasContributor = true
+			if strings.EqualFold(val, "on") || strings.EqualFold(val, "true") {
+				return nil, fmt.Errorf("refusing to wrap muse with --contributor-mode on: contributor traffic is training-eligible at Meta (fail-closed); rerun without it so Airlock can force it off")
+			}
+		}
+		if strings.HasPrefix(a, "--base-url") {
+			hasBaseURL = true
+			if val != gate {
+				return nil, fmt.Errorf("refusing to wrap muse with --base-url %q: it bypasses Airlock (expected the gate route %q; fail-closed)", val, gate)
+			}
+		}
+	}
+	_ = contributorEnabled // settings state only changes the caller's warning; injection is unconditional
+	if !hasBaseURL {
+		out = append(out, "--base-url", gate)
+	}
+	if !hasContributor {
+		out = append(out, "--contributor-mode", "off")
+	}
+	return out, nil
 }
 
 // mergeEnvReplacing removes any pre-existing entries whose key is in overrides or unsetKeys
@@ -550,12 +633,20 @@ func cmdDoctor(args []string) error {
 		{"127.0.0.1:8011", "antigravity_bridge (spawns agy cloud CLI directly)"},
 		{"127.0.0.1:8126", "amuse-builder-proxy (forwards directly to :8011)"},
 		{"127.0.0.1:8765", "route-proxy (can auto-spill to OpenCode-Go / OpenRouter cloud)"},
+		{"127.0.0.1:8317", "CLIProxyAPI relay (Meta subscription relay on :8317; clients pointed straight at it bypass Airlock — route them via /h/<harness>/w/<workflow>/cliproxy)"},
 	}
 	for _, b := range bridges {
 		if conn, err := net.DialTimeout("tcp", b.addr, 300*time.Millisecond); err == nil {
 			_ = conn.Close()
 			fmt.Printf("  Bypass warning:  %s is listening (%s) — traffic hitting it directly bypasses Airlock\n", b.addr, b.desc)
 		}
+	}
+
+	if _, ok := p.Upstreams["cliproxy"]; !ok {
+		fmt.Printf("  Policy warning:  no \"cliproxy\" upstream configured — the CLIProxyAPI relay on 127.0.0.1:8317 cannot be reached through the gate, so Muse relay traffic stays unproxied\n")
+	}
+	if on, found := museContributorEnabled(museSettingsPath()); found && on {
+		fmt.Printf("  Bypass warning:  Muse settings have contributor_mode_enabled=true — unwrapped muse runs pass the Meta provider unproxied and training-eligible; use `airlock wrap muse` (forces contributor off and routes through the gate) or turn Contributor mode off in muse /settings\n")
 	}
 
 	out, err := exec.Command("/sbin/pfctl", "-s", "info").CombinedOutput()

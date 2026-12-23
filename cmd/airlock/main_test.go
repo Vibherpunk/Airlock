@@ -122,3 +122,78 @@ func TestCmdVaultStageResolvePurge(t *testing.T) {
 		t.Fatalf("expected 0 active sessions after purge")
 	}
 }
+
+// Intent (SCR-2140 follow-on): wrapped Muse must reach Meta only through the
+// gate, with contributor mode forced off; anything else fails closed.
+func TestBuildMuseWrapArgsInjectsGateAndContributorOff(t *testing.T) {
+	got, err := buildMuseWrapArgs([]string{"muse"}, "coding", config.ModeAuto, "127.0.0.1:8440", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got, " ")
+	if !strings.Contains(joined, "--base-url http://127.0.0.1:8440/h/muse/w/coding/cliproxy") {
+		t.Fatalf("gate base-url not injected: %v", got)
+	}
+	if !strings.Contains(joined, "--contributor-mode off") {
+		t.Fatalf("contributor off not injected: %v", got)
+	}
+}
+
+func TestBuildMuseWrapArgsFailsClosedOnContributorOnAndForeignBaseURL(t *testing.T) {
+	if _, err := buildMuseWrapArgs([]string{"muse", "--contributor-mode", "on"}, "coding", config.ModeAuto, "127.0.0.1:8440", false); err == nil {
+		t.Fatal("expected fail-closed error for --contributor-mode on")
+	}
+	if _, err := buildMuseWrapArgs([]string{"muse", "--base-url=https://api.meta.ai"}, "coding", config.ModeAuto, "127.0.0.1:8440", false); err == nil {
+		t.Fatal("expected fail-closed error for foreign --base-url")
+	}
+	// The gate route itself is accepted without duplicating flags.
+	got, err := buildMuseWrapArgs([]string{"muse", "--base-url", "http://127.0.0.1:8440/h/muse/w/coding/cliproxy", "--contributor-mode", "off"}, "coding", config.ModeAuto, "127.0.0.1:8440", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(strings.Join(got, " "), "--base-url"); n != 1 {
+		t.Fatalf("expected exactly one --base-url, got %v", got)
+	}
+}
+
+func TestBuildMuseWrapArgsLocalOnlyRoutesLocal(t *testing.T) {
+	got, err := buildMuseWrapArgs([]string{"muse"}, "health", config.ModeLocalOnly, "127.0.0.1:8440", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(got, " "), "/h/muse/w/health/local") {
+		t.Fatalf("local_only muse wrap should route to local provider: %v", got)
+	}
+}
+
+func TestMuseContributorEnabledReadsSettings(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	// Realistic shape of the live ~/.config/muse/settings.json keys Airlock reads.
+	if err := os.WriteFile(path, []byte(`{"provider":"meta","model":"muse-wonder-1.0","contributor_mode_enabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if on, found := museContributorEnabled(path); !found || !on {
+		t.Fatalf("expected contributor=true found=true, got %v %v", on, found)
+	}
+	if err := os.WriteFile(path, []byte(`{"contributor_mode_enabled":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if on, found := museContributorEnabled(path); !found || on {
+		t.Fatalf("expected contributor=false found=true, got %v %v", on, found)
+	}
+	if _, found := museContributorEnabled(filepath.Join(dir, "missing.json")); found {
+		t.Fatal("missing settings file must report not-found")
+	}
+}
+
+// Review follow-up: fail-closed rejection must not depend on the Muse
+// settings file being readable (contributorEnabled=false is the unreadable case).
+func TestBuildMuseWrapArgsRejectsEvenWhenSettingsUnreadable(t *testing.T) {
+	if _, err := buildMuseWrapArgs([]string{"muse", "--contributor-mode=on"}, "coding", config.ModeAuto, "127.0.0.1:8440", false); err == nil {
+		t.Fatal("expected fail-closed error for contributor on with unreadable settings")
+	}
+	if _, err := buildMuseWrapArgs([]string{"muse", "--base-url", "http://127.0.0.1:8317"}, "coding", config.ModeAuto, "127.0.0.1:8440", false); err == nil {
+		t.Fatal("expected fail-closed error for direct-relay base-url with unreadable settings")
+	}
+}

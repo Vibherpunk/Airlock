@@ -197,7 +197,11 @@ airlock wrap goose --workflow finance -- goose
 eval "$(airlock env hermes --workflow coding)"
 # See deploy/harnesses/hermes.provider.yaml.example for custom_providers with key_env
 
-# Muse CLI (OpenAI, OpenRouter, and Anthropic providers; Muse's built-in Meta provider hardcodes api.meta.ai)
+# Muse CLI (OpenAI, OpenRouter, and Anthropic providers; the built-in Meta provider is
+# routed through the gate via the CLI's --base-url override to the CLIProxyAPI relay
+# upstream "cliproxy" on 127.0.0.1:8317, and contributor mode is forced off per run.
+# `airlock wrap muse` fails closed on --contributor-mode on or a foreign --base-url,
+# and `airlock doctor` warns when muse settings or a direct :8317 client bypass the gate)
 airlock wrap muse --workflow coding -- muse
 airlock wrap muse --workflow health -- muse
 ```

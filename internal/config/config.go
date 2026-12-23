@@ -236,6 +236,7 @@ func DefaultPolicy() *Policy {
 			"gemini":     "https://generativelanguage.googleapis.com",
 			"opencode":   "https://opencode.ai/zen/go",
 			"meta":       "https://api.meta.ai",
+			"cliproxy":   "http://127.0.0.1:8317",
 			"local":      "http://127.0.0.1:8000",
 		},
 		Workflows: map[string]WorkflowPolicy{

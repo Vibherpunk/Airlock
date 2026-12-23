@@ -37,3 +37,19 @@ func TestLoadReplacesDefaultMapsInsteadOfMerging(t *testing.T) {
 		t.Fatalf("default workflow 'coding' leaked into user policy! %+v", p.Workflows)
 	}
 }
+
+// Intent (SCR-2140 follow-on): the CLIProxyAPI relay ships as a default
+// loopback upstream so Muse relay traffic can pass the gate out of the box.
+func TestDefaultPolicyShipsCliproxyUpstream(t *testing.T) {
+	p := DefaultPolicy()
+	got, ok := p.Upstreams["cliproxy"]
+	if !ok {
+		t.Fatalf("default policy missing cliproxy upstream: %+v", p.Upstreams)
+	}
+	if got != "http://127.0.0.1:8317" {
+		t.Fatalf("cliproxy upstream = %q, want loopback relay on 8317", got)
+	}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("default policy with cliproxy must validate: %v", err)
+	}
+}

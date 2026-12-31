@@ -409,7 +409,8 @@ func nameBoundariesOK(val, ctx string) bool {
 	}
 	if i > 0 {
 		c := ctx[i-1]
-		if c == '_' || (c >= '0' && c <= '9') {
+		// Mid-word / acronym tail (the K of "OK. After") is not a name initial.
+		if c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
 			return false
 		}
 	}
@@ -612,6 +613,7 @@ townhouse duplex village town township borough district region regions area area
 national federal state local global international american english spanish french german
 kingdom republic empire union league association society foundation institute institution organization
 organisation committee council board commission bureau agency department ministry office administration
+result results reply replies response responses after before only once again then when while
 `) {
 		m[w] = true
 	}

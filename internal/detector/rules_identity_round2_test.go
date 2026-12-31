@@ -160,3 +160,24 @@ func TestRound2SecretStillSecret(t *testing.T) {
 		t.Errorf("secret not detected alongside name: %+v", eng.Scan(sample))
 	}
 }
+
+// Ordinary prose must not be masked as person names: acronym tails
+// ("OK. After") and comma prose ("result, reply") degraded gated prompts
+// (Infinitary connection check, Dec 31 2026).
+func TestProseNotMaskedAsNames(t *testing.T) {
+	eng := NewEngine(nil, nil)
+	for _, c := range []string{
+		"After its result, reply with only FIRSTMATE_CUSTOM_API_OK.",
+		"OK. After that, do it again.",
+		"OK. Do not call any other action.",
+	} {
+		if findings := eng.Scan(c); hasCategory(findings, "person") {
+			t.Errorf("prose %q masked as person: %+v", c, findings)
+		}
+	}
+	for _, c := range []string{"J. Public", "Public, Jane", "Jane P."} {
+		if findings := eng.Scan(c); !hasCategory(findings, "person") {
+			t.Errorf("legit name %q missed: %+v", c, findings)
+		}
+	}
+}

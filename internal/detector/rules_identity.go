@@ -806,6 +806,20 @@ func validReversedName(val string) bool {
 	if lexiconPair(first, last) {
 		return true
 	}
+	// Generic (non-lexicon) reversed names must be Titlecase/CAPS on both
+	// sides. Without this, every lowercase comma pair in ordinary prose
+	// ("result, reply") masked as a person: 1,804 redactions in one gated
+	// First Mate request (Dec 31 2026). Lexicon reversed stays any-case.
+	for _, w := range []string{first, last} {
+		upper := false
+		for _, r := range w {
+			upper = r >= 65 && r <= 90 || r > 127
+			break
+		}
+		if !upper {
+			return false
+		}
+	}
 	return validPersonName(first + " " + last)
 }
 

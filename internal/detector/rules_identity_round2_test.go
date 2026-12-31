@@ -170,12 +170,15 @@ func TestProseNotMaskedAsNames(t *testing.T) {
 		"After its result, reply with only FIRSTMATE_CUSTOM_API_OK.",
 		"OK. After that, do it again.",
 		"OK. Do not call any other action.",
+		"the result, reply was sent and the report, summary followed.",
+		"check the config, settings and the output, format before merging.",
+		"it finished, then restarted, because the queue, worker had stalled.",
 	} {
 		if findings := eng.Scan(c); hasCategory(findings, "person") {
 			t.Errorf("prose %q masked as person: %+v", c, findings)
 		}
 	}
-	for _, c := range []string{"J. Public", "Public, Jane", "Jane P."} {
+	for _, c := range []string{"J. Public", "Public, Jane", "Jane P.", "PUBLIC, JANE", "public, jane"} {
 		if findings := eng.Scan(c); !hasCategory(findings, "person") {
 			t.Errorf("legit name %q missed: %+v", c, findings)
 		}

@@ -272,6 +272,31 @@ treat a passing canary as proof that real data cannot leak. Note
 fronting a Contributor lane is a per-harness routing decision in
 `policy.json`, not a global switch.
 
+### What it scans for — and what that implies it can miss
+
+Airlock is a pattern/context detector, not a semantic understanding of
+confidentiality. If a value does not resemble a row below, is not a
+configured custom entity or sensitive path, and is not caught by optional
+local NER, assume it can pass.
+
+| Scans for | Examples | Imagine it missing |
+| --- | --- | --- |
+| Live credentials (hard-block) | Known provider key formats, PEM/SSH private keys, bearer tokens, credential-bearing URIs, `KEY=value` secret assignments, high-entropy key-like strings | A novel or low-entropy password/token format, a secret split or paraphrased so no recognizable span remains, or one visible only inside image pixels, a compressed archive, or encoding deeper than the shadow-scan bounds. JWTs are the stated exception: redacted in ordinary text, not hard-blocked. |
+| People and contact details | Person-name pairs and labeled/titled/slug/snake_case/camelCase forms; plain, bracketed, and word-form email; US phone forms including digit streams; street addresses, PO Boxes, city/state/ZIP | A bare first or last name, a nickname/initial with no label, both-dictionary-word names with no anchor, a name split by a blank line, non-US phone/address shapes with no recognizable structure, or prose word-form email that looks like an ordinary sentence. |
+| Identity and dates | SSN/ITIN/EIN shapes, passport and driver's-license numbers in context, dates of birth in numeric and written forms, VIN and plate-like identifiers in context | Unlabeled foreign/local ID numbers, partial identifiers (last four digits alone), account/order numbers that resemble ordinary references, or a birth date deliberately written as an ambiguous version/quantity shape. |
+| Finance | Luhn-valid cards, IBAN, ABA routing, bank/brokerage account numbers in context, SWIFT/BIC in wire context, tax-statement payloads with figures or tax IDs | A bare balance, salary, price, or ledger amount with no account/tax context; an unlabeled account number indistinguishable from an order number; crypto wallet addresses and other asset identifiers with no dedicated rule or custom entity. |
+| Health | MRN, NPI, DEA, Medicare MBI, insurance member/group IDs, ICD-10 in clinical context, HL7/FHIR payloads, clinical narrative with patient context | A diagnosis, medication, symptom, or treatment described in ordinary prose with no code, identifier, label, or patient-record context. |
+| Organizations and configured entities | `custom_entities` people, orgs, products, projects, addresses, and generic entities, including separator/slug variants; optional local NER for person/org/address | Any client, company, product, project, codename, or deal name you have not configured and NER does not extract. Airlock cannot know an unlisted proper noun is confidential merely because it matters to you. |
+| Devices and network identifiers | Bare/contextual IPv4 and IPv6, UUID/GUID, MAC, device UUID in context | Identifiers in protocol-vocabulary fields or unlabelled binary strings where bare ID shapes are exempt, short/opaque IDs with no label or structure, and identifiers rendered only as pixels. |
+| Reidentification clues | “Only/one of/superlative/trait + role” descriptions anchored to an organization, place, age, ZIP, or similar quasi-identifier in the same clause | Indirect identification spread across sentences or turns, unknown-head descriptions with no org anchor, bare `one <role> at <org>` counts, or a combination of harmless-looking facts whose uniqueness requires outside knowledge. |
+| Local paths | Configured `sensitive_paths` prefixes and path-shaped values caught by policy | A relative filename, project codename, or directory name that is not under a configured sensitive prefix and contains no detectable person/entity/secret. |
+| Obfuscated copies | Base64, hex, percent-encoding, Unicode normalization/homoglyphs, spaced digits, stringified/nested JSON, tool arguments, thinking blocks, data URIs and inline payloads within documented bounds | Very short base64, the middle of very large blobs/binaries, percent nesting deeper than 8 levels, compressed archive/PDF contents, image OCR/pixels, and transformations that destroy the original recognizable span. |
+
+The practical rule: configure every roster, client, org, product, project,
+codename, and sensitive path you already know is private. Pattern detection
+is the safety net for recognizable values, not a substitute for naming the
+things only you know are confidential.
+
 Reliability on inference routes: transient gateway/rate-limit statuses
 (429/502/503/504, honoring capped Retry-After) and pre-write transport
 failures (dial/DNS/refused) retry up to 3 attempts before any response byte

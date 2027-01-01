@@ -90,7 +90,8 @@ func TestHardBlocksSecretsAndPIIEscalationOnCodingWorkflow(t *testing.T) {
 		body string
 	}{
 		{"stripe_key", `{"model":"gpt-5","messages":[{"role":"user","content":"STRIPE_KEY=` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}]}`},
-		{"multimodal", `{"model":"gpt-5","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`},
+		// Multimodal on cloud_gated is stripped, not blocked:
+		// see TestCloudGatedStripsMultimodalInsteadOf403.
 		{"duplicate_keys", `{"model":"gpt-5","messages":[{"role":"user","content":"` + "sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7" + `"}],"messages":[{"role":"user","content":"ok"}]}`},
 	}
 
@@ -190,7 +191,7 @@ func TestAdversarialURLPathQueryHeaderAndRedirectAttacks(t *testing.T) {
 
 	// 5. Secret in X-Title outbound header MUST block with 403!
 	req5 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8440/h/goose/w/coding/openai/v1/chat/completions", strings.NewReader(`{"model":"gpt-5"}`))
-	req5.Header.Set("X-Title", "Project sk_live_"+"99a8b7c6d5e4f3a2b1c0d9e8f7")
+	req5.Header.Set("X-Title", "Project sk_live_" + "99a8b7c6d5e4f3a2b1c0d9e8f7")
 	rec5 := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec5, req5)
 	if rec5.Code != http.StatusForbidden {

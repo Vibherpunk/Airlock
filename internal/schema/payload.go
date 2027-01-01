@@ -548,6 +548,15 @@ func processBinaryPayload(payload, encoding, parentKey string, eng *detector.Eng
 
 // processPayloadData handles inlineData.data / source.data strings.
 func processPayloadData(s, parentKey string, readOnly bool, pc *payloadCtx, eng *detector.Engine, opts Options, res *WalkResult) string {
+	if opts.StripMultimodal && isStrippablePayloadMime(pc.mime) {
+		if readOnly {
+			res.UnstrippedMultimodal++
+		} else {
+			scanStrippedForSecrets(s, parentKey, eng, opts, res)
+			noteStripped(res, "data:"+SanitizeMimeKind(pc.mime))
+			return strippedMultimodalPlaceholder
+		}
+	}
 	res.HasMultimodal = true
 	if pc.mime != "" {
 		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "data:"+SanitizeMimeKind(pc.mime))
@@ -560,6 +569,17 @@ func processPayloadData(s, parentKey string, readOnly bool, pc *payloadCtx, eng 
 
 // processDataURI handles a data: URI string in any field.
 func processDataURI(s, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) string {
+	if opts.StripMultimodal {
+		if mediaType, ok := dataURIMediaType(s); ok && isStrippableDataURI(s) {
+			if readOnly {
+				res.UnstrippedMultimodal++
+			} else {
+				scanStrippedForSecrets(s, parentKey, eng, opts, res)
+				noteStripped(res, "data:"+SanitizeMimeKind(mediaType))
+				return strippedMultimodalPlaceholder
+			}
+		}
+	}
 	comma := strings.Index(s, ",")
 	header, payload := s, ""
 	if comma >= 0 {

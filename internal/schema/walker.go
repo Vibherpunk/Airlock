@@ -35,7 +35,14 @@ type WalkResult struct {
 	ShadowCategories map[string]int
 	HasMultimodal    bool
 	MultimodalKinds  []string
-	Mutated          bool
+	// StrippedMultimodal counts attachment parts replaced with a text
+	// placeholder under Options.StripMultimodal.
+	StrippedMultimodal int
+	// UnstrippedMultimodal counts attachment markers that stripping
+	// could not remove (e.g. in read-only protocol fields). Callers
+	// that strip must still fail closed when this is non-zero.
+	UnstrippedMultimodal int
+	Mutated              bool
 	// UnknownVocabPassed counts unknown-but-clean mime/type/model
 	// values that passed under scan-and-pass inversion, by kind
 	// ("mime"/"type"/"model"). Fixed keys only; the values
@@ -55,7 +62,13 @@ type Options struct {
 	// allow_multimodal): sensitive findings inside binary payloads
 	// divert instead of blocking.
 	DivertMultimodal bool
-	Session          *vault.Session
+	// StripMultimodal replaces multimodal attachment parts with a
+	// text placeholder instead of forwarding or blocking them
+	// (cloud_gated workflows with allow_multimodal=false). Secrets
+	// inside a stripped part still hard-block; anything that cannot
+	// be stripped is counted in WalkResult.UnstrippedMultimodal.
+	StripMultimodal bool
+	Session         *vault.Session
 }
 
 // redactableIDKeys are read-only fields where reversible redaction
@@ -248,6 +261,9 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, pa
 
 	case map[string]any:
 		detectMultimodal(v, res)
+		if stripped, ok := tryStripMultimodalPart(v, parentKey, readOnly, eng, opts, res); ok {
+			return stripped
+		}
 
 		// Thinking/reasoning/tool blocks are scrubbed like every other content
 		// type (round 2): no read-only exemption for thinking text. Only the
@@ -331,6 +347,9 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, pa
 					continue
 				}
 			}
+			if stripMultimodalValueKey(v, k, childReadOnly, eng, opts, res) {
+				continue
+			}
 			walked := walkNode(val, k, childReadOnly, childUserData, payloadForChild(parentKey, v, k), eng, opts, res)
 			if newKey != k {
 				delete(v, k)
@@ -352,6 +371,9 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, pa
 			}
 		}
 
+		if opts.StripMultimodal && hasUnstrippedMultimodalMarker(v) {
+			res.UnstrippedMultimodal++
+		}
 		if isThinkingBlock {
 			newThinking, _ := v["thinking"].(string)
 			newText, _ := v["text"].(string)

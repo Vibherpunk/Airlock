@@ -425,7 +425,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			RedactSet:        redactSet,
 			DivertSet:        divertSet,
 			DivertMultimodal: wf.Mode == config.ModeAuto && !wf.AllowMultimodal,
-			Session:          sess,
+			// cloud_gated + allow_multimodal=false strips attachment
+			// parts to a text placeholder instead of hard-403ing the
+			// whole session; auto still diverts multimodal to local,
+			// block_only still blocks.
+			StripMultimodal: wf.Mode == config.ModeCloudGated && !wf.AllowMultimodal,
+			Session:         sess,
 		}
 		sanitized, res, err := schema.InspectAndSanitize(rawBody, reqEng, opts)
 		if err != nil {
@@ -487,8 +492,19 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if res.HasMultimodal && !wf.AllowMultimodal {
-			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, unknownVocabCounts(res), nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
+		// Forward multimodal only when stripping actually removed
+		// every attachment (cloud_gated strip mode). block_only and
+		// any unstripped marker still fail closed.
+		stripMode := wf.Mode == config.ModeCloudGated && !wf.AllowMultimodal
+		if res.HasMultimodal && !wf.AllowMultimodal &&
+			!(stripMode && res.StrippedMultimodal > 0 && res.UnstrippedMultimodal == 0) {
+			blockRules := unknownVocabCounts(res)
+			if blockRules == nil {
+				blockRules = make(map[string]int)
+			}
+			blockRules["multimodal_stripped"] = res.StrippedMultimodal
+			blockRules["multimodal_unstripped"] = res.UnstrippedMultimodal
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, blockRules, nil, res.MultimodalKinds, "multimodal payload blocked on cloud route (unstrippable)", start)
 			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_multimodal_blocked",
 				fmt.Sprintf("Blocked by Airlock: multimodal attachments (%s) are not allowed on cloud workflow %q; use a local_only workflow (local oMLX supports vision)", strings.Join(res.MultimodalKinds, ", "), rt.workflow))
 			return
@@ -536,6 +552,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			ruleCounts[k] = v
 		}
 	}
+	var mmKinds []string
+	if walkRes != nil && walkRes.StrippedMultimodal > 0 {
+		action = "redact_forward"
+		if ruleCounts == nil {
+			ruleCounts = make(map[string]int)
+		}
+		ruleCounts["multimodal_stripped"] = walkRes.StrippedMultimodal
+		mmKinds = walkRes.MultimodalKinds
+	}
 	if walkRes != nil && len(walkRes.UnknownVocabPassed) > 0 {
 		if ruleCounts == nil {
 			ruleCounts = make(map[string]int)
@@ -547,7 +572,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		action = "error"
 		reason = "upstream response error"
 	}
-	s.logEvent(p, rt, string(wf.Mode), action, finalStatus, ruleCounts, nil, nil, reason, start)
+	s.logEvent(p, rt, string(wf.Mode), action, finalStatus, ruleCounts, nil, mmKinds, reason, start)
 	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
 		panic(http.ErrAbortHandler)
 	}
@@ -1152,6 +1177,9 @@ var auditBlockCtxKeys = func() map[string]bool {
 }()
 
 func auditKeyAllowed(k string) bool {
+	if k == "multimodal_stripped" || k == "multimodal_unstripped" {
+		return true
+	}
 	if detector.KnownAuditKeys()[k] || auditHashKeyRe.MatchString(k) {
 		return true
 	}
@@ -1206,7 +1234,7 @@ var auditKindVocab = func() map[string]bool {
 	for _, k := range []string{
 		"image", "image_url", "input_image", "image_file", "document",
 		"input_file", "input_audio", "audio", "file", "video",
-		"input_video", "base64", "inlineData", "inline_data", "fileData",
+		"input_video", "base64", "inlineData", "inline_data", "fileData", "file_url",
 		"file_data", "audio_url", "video_url",
 		"source:url", "source:base64", "source:file",
 	} {

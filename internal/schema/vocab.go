@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/Vibherpunk/airlock/internal/detector"
@@ -394,6 +395,30 @@ func knownModelValue(s string) bool {
 	return hasFamily
 }
 
+// vaultTokenRe matches exactly one vault token: the AIRLOCK_<TAG>_<NN>
+// form (including the overflow bucket) and every format-preserving
+// synthetic mintFormatPreserving can produce (contact email, 555 phone,
+// synthetic card, reserved SSN).
+var vaultTokenRe = regexp.MustCompile(`^(AIRLOCK_[A-Z0-9]+_[0-9]+|contact_[0-9]+@example\.com|\+1-555-010-[0-9]{4}|4000-0000-00[0-9]{2}-[0-9]{4}|900-00-[0-9]{4})$`)
+
+// vaultedWholeValue reports whether the entire vocab value is itself a
+// vaulted value, as opposed to merely containing a vaulted substring.
+// ReplaceKnown replaces the longest vaulted match first, so a whole-value
+// match collapses s to exactly one token; a substring match leaves the
+// surrounding vocabulary in place. Substring matches must not block:
+// in a large session the vault inevitably contains short strings that
+// occur inside legitimate model/mime/type vocabulary (e.g. a vaulted
+// "spark" inside "muse-spark-1.3-contributor"), and the detector scan
+// above already blocks genuinely sensitive slugs (names, emails,
+// secrets) embedded in a vocab value.
+func vaultedWholeValue(opts Options, s string) bool {
+	if opts.Session == nil {
+		return false
+	}
+	replaced := opts.Session.ReplaceKnown(s)
+	return replaced != s && vaultTokenRe.MatchString(replaced)
+}
+
 // processVocabValue implements scan-and-pass for one mime/type/model
 // string. It always returns the value unchanged; sensitive findings
 // are appended to res.BlockFindings (fail closed, never redact a
@@ -426,7 +451,7 @@ func processVocabValue(s, parentKey, kind string, eng *detector.Engine, opts Opt
 		if blocked {
 			return s
 		}
-		if opts.Session != nil && opts.Session.ReplaceKnown(s) != s {
+		if vaultedWholeValue(opts, s) {
 			res.BlockFindings = append(res.BlockFindings, detector.Finding{
 				RuleID: "vaulted_value_in_readonly", Category: detector.CatIdentity, Value: s})
 			noteBlockContext(res, parentKey)
@@ -450,9 +475,10 @@ func processVocabValue(s, parentKey, kind string, eng *detector.Engine, opts Opt
 	if len(res.BlockFindings) > 0 {
 		return s
 	}
-	// Vaulted value reappearing in a vocab field blocks like other
-	// read-only fields.
-	if opts.Session != nil && opts.Session.ReplaceKnown(s) != s {
+	// A vocab value that is itself a vaulted value blocks like other
+	// read-only fields; a vaulted substring inside clean vocabulary
+	// does not (see vaultedWholeValue).
+	if vaultedWholeValue(opts, s) {
 		res.BlockFindings = append(res.BlockFindings, detector.Finding{
 			RuleID: "vaulted_value_in_readonly", Category: detector.CatIdentity, Value: s})
 		noteBlockContext(res, parentKey)

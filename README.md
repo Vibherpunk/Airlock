@@ -283,6 +283,25 @@ event aborts as "upstream stream truncated" instead of presenting a
 partial answer as complete, and client disconnects are audited as such
 rather than as upstream errors.
 
+Performance (measured 2026-12-31, Mac Studio, synthetic payloads):
+Airlock's own overhead is milliseconds once warm. Health checks answer in
+~0.2 ms median. Scanning runs detector rules in parallel (bounded worker
+pool, up to 8 workers) with an exact-result cache (64-byte floor, 8192
+entries) and singleflight coalescing, so resent conversation history hits
+the cache instead of rescanning: a warm 500 KB many-message history scans
+in ~29.5 ms median (~29.9 ms for the append-one-turn pattern), a single
+clean 500 KB string in ~5.6 ms, and 2 MB in ~15.6 ms. Cold first-sight
+scans cost more: ~137 ms at 100 KB, ~646 ms at 500 KB, ~2.6 s at 2 MB
+(~3.0 s for a many-message 500 KB history). Secret-bearing strings are
+deliberately never cached. End-to-end latency on a cloud lane is dominated
+by context size and the model, not Airlock: a tiny prompt through Airlock
+measured ~1.9 s median total on a Contributor lane and ~1.5 s on Ember,
+while a local model answered with ~3 ms time-to-first-token and
+~150-180 ms total. A multi-minute reply on a ~122k-token history is the
+history being resent to a reasoning model (plus any retry queue), with
+Airlock adding roughly 30 ms warm; cutting that requires a shorter/fresher
+conversation or a local model, not scanner tuning.
+
 Verification: `go vet ./...` and `go test ./...` (including `-race`) cover
 synthetic canaries for the forms above, obfuscation variants, read-only-field
 blocking, audit sanitization, and cache behavior. Live checks are synthetic

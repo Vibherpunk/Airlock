@@ -525,24 +525,27 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_url", "Failed to construct upstream URL")
 		return
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(outboundBody))
+	resp, err := doUpstream(r.Context(), s.cloudClient, r.Method == http.MethodPost && inferencePath(rt.upstreamPath), func() (*http.Request, error) {
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(outboundBody))
+		if err != nil {
+			return nil, err
+		}
+		copyAllowedHeaders(outReq.Header, r.Header)
+		outReq.Header.Del("Accept-Encoding")
+		return outReq, nil
+	})
 	if err != nil {
-		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadGateway, nil, nil, nil, "request build error", start)
-		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_request_error", "Failed to build upstream request")
-		return
-	}
-	copyAllowedHeaders(outReq.Header, r.Header)
-	outReq.Header.Del("Accept-Encoding")
-
-	resp, err := s.cloudClient.Do(outReq)
-	if err != nil {
+		if r.Context().Err() != nil {
+			s.logEvent(p, rt, string(wf.Mode), "error", 499, nil, nil, nil, "client disconnected", start)
+			return
+		}
 		s.logEvent(p, rt, string(wf.Mode), "error", http.StatusBadGateway, nil, nil, nil, "upstream unreachable", start)
 		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_upstream_unreachable", "Upstream provider unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
-	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, sess)
+	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, sess, rt.upstreamPath)
 	action := "allow"
 	var ruleCounts map[string]int
 	if walkRes != nil && walkRes.RedactedCount > 0 {
@@ -567,15 +570,126 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		mergeUnknownVocabCounts(ruleCounts, walkRes)
 	}
-	reason := ""
-	if streamErr != nil {
+	reason := streamErrorReason(r.Context(), finalStatus, streamErr)
+	if streamErr != nil || reason != "" {
 		action = "error"
-		reason = "upstream response error"
 	}
 	s.logEvent(p, rt, string(wf.Mode), action, finalStatus, ruleCounts, nil, mmKinds, reason, start)
 	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// upstreamRetryableStatus reports whether an upstream status is a transient
+// provider failure worth one more attempt before anything reaches the client.
+// Auth failures (401/403) are never retried: a stale key stays stale.
+func upstreamRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// inferencePath reports whether retrying a POST is safe: generation requests
+// have no client-visible side effect until a response is emitted, and Airlock
+// retries only before the first response byte is written.
+func inferencePath(path string) bool {
+	return strings.HasSuffix(path, "/chat/completions") ||
+		path == "/v1/responses" ||
+		path == "/v1/messages" ||
+		strings.HasSuffix(path, ":generateContent") ||
+		strings.HasSuffix(path, ":streamGenerateContent")
+}
+
+func preWriteTransportError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return strings.Contains(err.Error(), "connection refused")
+}
+
+// doUpstream performs the upstream request, retrying transient failures
+// (transport error, 429/5xx) up to 3 attempts total with short backoff.
+// It never retries after the client disconnects, and never retries auth
+// failures. makeReq must build a fresh request per attempt.
+func doUpstream(ctx context.Context, client *http.Client, retry bool, makeReq func() (*http.Request, error)) (*http.Response, error) {
+	attempts := 1
+	if retry {
+		attempts = 3
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 750 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		req, err := makeReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil || !preWriteTransportError(err) {
+				return nil, err
+			}
+			continue
+		}
+		if attempt < attempts-1 && upstreamRetryableStatus(resp.StatusCode) {
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, perr := time.ParseDuration(ra + "s"); perr == nil && secs > 0 {
+					if secs > 10*time.Second {
+						secs = 10 * time.Second
+					}
+					select {
+					case <-ctx.Done():
+						resp.Body.Close()
+						return nil, ctx.Err()
+					case <-time.After(secs):
+					}
+				}
+			}
+			drainTimer := time.AfterFunc(2*time.Second, func() { resp.Body.Close() })
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			drainTimer.Stop()
+			resp.Body.Close()
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
+}
+
+// streamErrorReason classifies a response-stream failure for the audit log
+// without recording error text (which can carry upstream detail).
+func streamErrorReason(ctx context.Context, status int, err error) string {
+	if err != nil {
+		if errors.Is(err, stream.ErrTruncatedStream) && ctx.Err() == nil {
+			return "upstream stream truncated"
+		}
+		if ctx.Err() != nil {
+			return "client disconnected"
+		}
+		if errors.Is(err, stream.ErrTruncatedStream) {
+			return "upstream stream truncated"
+		}
+		return "upstream response error"
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return "upstream auth rejected (stale key?)"
+	}
+	return ""
 }
 
 func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, p *config.Policy, rt routeInfo, rawBody []byte, start time.Time) {
@@ -591,41 +705,48 @@ func (s *Server) handlePassthrough(w http.ResponseWriter, r *http.Request, p *co
 		writeGateError(w, rt.provider, http.StatusBadRequest, "airlock_invalid_url", "Failed to construct upstream URL")
 		return
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(rawBody))
-	if err != nil {
-		s.logEvent(p, rt, "passthrough", "error", http.StatusBadGateway, nil, nil, nil, "request build error", start)
-		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_request_error", "Failed to build upstream request")
-		return
-	}
 	client := s.cloudClient
 	if rt.provider == "local" {
 		client = s.localClient
-		outReq.Header.Set("Content-Type", "application/json")
-		if accept := r.Header.Get("Accept"); accept != "" {
-			outReq.Header.Set("Accept", accept)
-		}
-		if s.localAPIKey != "" {
-			outReq.Header.Set("Authorization", "Bearer "+s.localAPIKey)
-		}
-	} else {
-		copyAllowedHeaders(outReq.Header, r.Header)
-		outReq.Header.Del("Accept-Encoding")
 	}
-
-	resp, err := client.Do(outReq)
+	resp, err := doUpstream(r.Context(), client, r.Method == http.MethodPost && inferencePath(rt.upstreamPath), func() (*http.Request, error) {
+		outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), bytes.NewReader(rawBody))
+		if err != nil {
+			return nil, err
+		}
+		if rt.provider == "local" {
+			outReq.Header.Set("Content-Type", "application/json")
+			if accept := r.Header.Get("Accept"); accept != "" {
+				outReq.Header.Set("Accept", accept)
+			}
+			if s.localAPIKey != "" {
+				outReq.Header.Set("Authorization", "Bearer "+s.localAPIKey)
+			}
+		} else {
+			copyAllowedHeaders(outReq.Header, r.Header)
+			outReq.Header.Del("Accept-Encoding")
+		}
+		return outReq, nil
+	})
 	if err != nil {
+		if r.Context().Err() != nil {
+			s.logEvent(p, rt, "passthrough", "error", 499, nil, nil, nil, "client disconnected", start)
+			return
+		}
 		s.logEvent(p, rt, "passthrough", "error", http.StatusBadGateway, nil, nil, nil, "upstream unreachable", start)
 		writeGateError(w, rt.provider, http.StatusBadGateway, "airlock_upstream_unreachable", "Upstream provider unreachable")
 		return
 	}
 	defer resp.Body.Close()
 
-	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, nil)
+	finalStatus, streamErr := s.writeUpstreamResponse(p, w, resp, nil, rt.upstreamPath)
 	action := "passthrough"
 	reason := "airlock paused"
 	if streamErr != nil {
 		action = "error"
-		reason = "upstream response error"
+		reason = streamErrorReason(r.Context(), finalStatus, streamErr)
+	} else if r401 := streamErrorReason(r.Context(), finalStatus, nil); r401 != "" {
+		reason = r401
 	}
 	s.logEvent(p, rt, "passthrough", action, finalStatus, nil, nil, nil, reason, start)
 	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
@@ -733,9 +854,14 @@ func (s *Server) handleLocalOnly(w http.ResponseWriter, r *http.Request, p *conf
 	if translatedResponses && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		finalStatus, streamErr = writeResponsesFromChat(w, resp)
 	} else {
-		finalStatus, streamErr = s.writeUpstreamResponse(p, w, resp, nil)
+		finalStatus, streamErr = s.writeUpstreamResponse(p, w, resp, nil, rt.upstreamPath)
 	}
-	s.logEvent(p, rt, string(wf.Mode), "local_route", finalStatus, nil, nil, nil, "routed to loopback local backend", start)
+	localAction, localReason := "local_route", "routed to loopback local backend"
+	if streamErr != nil {
+		localAction = "error"
+		localReason = streamErrorReason(r.Context(), finalStatus, streamErr)
+	}
+	s.logEvent(p, rt, string(wf.Mode), localAction, finalStatus, nil, nil, nil, localReason, start)
 	if streamErr != nil && errors.Is(streamErr, errAbortStream) {
 		panic(http.ErrAbortHandler)
 	}
@@ -754,7 +880,7 @@ var hopByHopHeaders = map[string]bool{
 	"upgrade":             true,
 }
 
-func (s *Server) writeUpstreamResponse(p *config.Policy, w http.ResponseWriter, resp *http.Response, sess *vault.Session) (int, error) {
+func (s *Server) writeUpstreamResponse(p *config.Policy, w http.ResponseWriter, resp *http.Response, sess *vault.Session, upstreamPath string) (int, error) {
 	// Collect dynamic Connection-nominated hop-by-hop headers.
 	extraHop := map[string]bool{}
 	for _, c := range resp.Header.Values("Connection") {
@@ -788,8 +914,8 @@ func (s *Server) writeUpstreamResponse(p *config.Policy, w http.ResponseWriter, 
 		if flusher != nil {
 			flushFn = flusher.Flush
 		}
-		if err := stream.RehydrateSSE(w, resp.Body, sess, flushFn); err != nil {
-			return resp.StatusCode, errAbortStream
+		if err := stream.RehydrateSSEChecked(w, resp.Body, sess, flushFn, inferencePath(upstreamPath) && resp.StatusCode >= 200 && resp.StatusCode < 300); err != nil {
+			return resp.StatusCode, fmt.Errorf("%w: %w", errAbortStream, err)
 		}
 		return resp.StatusCode, nil
 	}

@@ -17,6 +17,44 @@ import (
 
 const maxSSELineBytes = 16 * 1024 * 1024 // 16 MiB per SSE line safety cap
 
+// ErrTruncatedStream marks an SSE stream that ended (clean EOF or read
+// error) before any terminal event: no [DONE], finish_reason, message_stop,
+// or response.completed. The client must treat the answer as incomplete.
+var ErrTruncatedStream = errors.New("upstream SSE stream truncated before terminal event")
+
+// terminalMarkers are substrings that prove a stream reached its end.
+var terminalMarkers = []string{
+	"data: [DONE]",
+	"data:[DONE]",
+	`"finish_reason":"`,
+	`"finish_reason": "`,
+	`"type":"message_stop"`,
+	`"type": "message_stop"`,
+	`"type":"response.completed"`,
+	`"type": "response.completed"`,
+	`"type":"response.incomplete"`,
+	`"type": "response.incomplete"`,
+	`"finishReason":"`,
+	`"finishReason": "`,
+	`"type":"response.failed"`,
+	`"type": "response.failed"`,
+	`"type":"error"`,
+	`"type": "error"`,
+	`"error":{`,
+	`"error": {`,
+	`"blockReason":"`,
+	`"blockReason": "`,
+}
+
+func hasTerminalMarker(s string) bool {
+	for _, m := range terminalMarkers {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // SlidingRehydrator re-hydrates AIRLOCK_* placeholders across arbitrarily split streaming
 // text chunks without breaking tokens split across BPE/SSE boundaries.
 type SlidingRehydrator struct {
@@ -165,12 +203,32 @@ func (st *sseState) get(key string, jsonFrag bool) *SlidingRehydrator {
 // SlidingRehydrators, and flushing buffered deltas BEFORE terminal/stop events without breaking
 // SSE event framing or JSON escaping.
 func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn func()) error {
+	return RehydrateSSEChecked(dst, src, sess, flushFn, false)
+}
+
+// RehydrateSSEChecked is RehydrateSSE with optional terminal-event
+// validation: when expectTerminal is true and the stream carries data
+// events but ends without a terminal marker, it returns ErrTruncatedStream
+// so the caller aborts instead of presenting a partial answer as complete.
+func RehydrateSSEChecked(dst io.Writer, src io.Reader, sess *vault.Session, flushFn func(), expectTerminal bool) error {
 	// Fast pass-through when session has no reversible tokens.
 	if sess == nil || !sess.HasTokens() {
 		buf := make([]byte, 32*1024)
+		sawTerminal := false
+		var tail string
 		for {
 			n, rerr := src.Read(buf)
 			if n > 0 {
+				chunk := string(buf[:n])
+				joined := tail + chunk
+				if hasTerminalMarker(joined) {
+					sawTerminal = true
+				}
+				if len(joined) > 64 {
+					tail = joined[len(joined)-64:]
+				} else {
+					tail = joined
+				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					return werr
 				}
@@ -180,7 +238,13 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 			}
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
+					if expectTerminal && !sawTerminal {
+						return ErrTruncatedStream
+					}
 					return nil
+				}
+				if expectTerminal && !sawTerminal {
+					return fmt.Errorf("%w: %w", ErrTruncatedStream, rerr)
 				}
 				return rerr
 			}
@@ -485,7 +549,14 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 		return nil
 	}
 
+	sawTerminal := false
 	processEvent := func(ev *sseEvent) error {
+		if len(ev.dataLines) > 0 {
+			joined := strings.Join(ev.dataLines, "\n")
+			if joined == "[DONE]" || hasTerminalMarker(joined) {
+				sawTerminal = true
+			}
+		}
 		if len(ev.dataLines) == 0 {
 			if len(ev.rawLines) > 0 {
 				return writeBlock(ev.rawLines, "")
@@ -585,6 +656,9 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 	for {
 		line, err := readLineBounded(br, maxSSELineBytes)
 		if err != nil && !errors.Is(err, io.EOF) {
+			if expectTerminal && !sawTerminal {
+				return fmt.Errorf("%w: %w", ErrTruncatedStream, err)
+			}
 			return err
 		}
 		trimmed := strings.TrimRight(line, "\r\n")
@@ -627,6 +701,9 @@ func RehydrateSSE(dst io.Writer, src io.Reader, sess *vault.Session, flushFn fun
 	}
 	if err := flushGemini(); err != nil {
 		return err
+	}
+	if expectTerminal && !sawTerminal {
+		return ErrTruncatedStream
 	}
 	return nil
 }

@@ -272,6 +272,17 @@ treat a passing canary as proof that real data cannot leak. Note
 fronting a Contributor lane is a per-harness routing decision in
 `policy.json`, not a global switch.
 
+Reliability on inference routes: transient gateway/rate-limit statuses
+(429/502/503/504, honoring capped Retry-After) and pre-write transport
+failures (dial/DNS/refused) retry up to 3 attempts before any response byte
+reaches the client; auth failures (401/403) never retry, so a stale key
+surfaces immediately in the audit log as "upstream auth rejected (stale
+key?)". SSE generation streams are terminal-checked: a stream ending
+without a DONE, finish_reason, message_stop, or Responses/Gemini terminal
+event aborts as "upstream stream truncated" instead of presenting a
+partial answer as complete, and client disconnects are audited as such
+rather than as upstream errors.
+
 Verification: `go vet ./...` and `go test ./...` (including `-race`) cover
 synthetic canaries for the forms above, obfuscation variants, read-only-field
 blocking, audit sanitization, and cache behavior. Live checks are synthetic

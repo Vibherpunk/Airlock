@@ -2,6 +2,8 @@ package schema
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +17,12 @@ import (
 
 // WalkResult summarizes everything found while inspecting an outbound LLM JSON payload.
 type WalkResult struct {
-	BlockFindings      []detector.Finding
+	BlockFindings []detector.Finding
+	// BlockContexts counts block findings by parent key. Keys are
+	// sanitized by noteBlockContext (allowlisted protocol keys verbatim,
+	// anything else hashed) because parent keys are client-controlled and
+	// this map is merged into the audit log's rule counts.
+	BlockContexts      map[string]int
 	RedactedCount      int
 	RedactedRules      map[string]int
 	RedactedCategories map[string]int
@@ -29,6 +36,11 @@ type WalkResult struct {
 	HasMultimodal    bool
 	MultimodalKinds  []string
 	Mutated          bool
+	// UnknownVocabPassed counts unknown-but-clean mime/type/model
+	// values that passed under scan-and-pass inversion, by kind
+	// ("mime"/"type"/"model"). Fixed keys only; the values
+	// themselves never enter audit.
+	UnknownVocabPassed map[string]int
 }
 
 // Options controls what categories hard-block vs. reversibly redact during AST traversal.
@@ -38,13 +50,39 @@ type Options struct {
 	// DivertSet lists categories whose shadow findings signal a local divert
 	// instead of blocking or redacting. May be nil (behaves as empty).
 	DivertSet map[string]bool
-	Session   *vault.Session
+	// DivertMultimodal signals that the caller routes multimodal
+	// payloads to the local backend (auto mode without
+	// allow_multimodal): sensitive findings inside binary payloads
+	// divert instead of blocking.
+	DivertMultimodal bool
+	Session          *vault.Session
 }
+
+// redactableIDKeys are read-only fields where reversible redaction
+// preserves protocol semantics (correlation ids), unlike model/role/tool
+// name/signature where a token would corrupt the field and blocking is
+// the honest failure.
+var redactableIDKeys = map[string]bool{
+	"id":           true,
+	"tool_call_id": true,
+	"tool_use_id":  true,
+	"call_id":      true,
+}
+
+// Typed opaque JWT drop uses detector.IsJWT so short-signature,
+// alg:none empty-signature, and empty-payload (e30) forms drop too.
 
 var immutableProtocolKeys = map[string]bool{
 	"model":             true,
 	"role":              true,
 	"type":              true,
+	"media_type":        true,
+	"mimeType":          true,
+	"mime_type":         true,
+	"mediaType":         true,
+	"content_type":      true,
+	"contentType":       true,
+	"mime":              true,
 	"tool_call_id":      true,
 	"tool_use_id":       true,
 	"call_id":           true,
@@ -55,6 +93,8 @@ var immutableProtocolKeys = map[string]bool{
 	"cache_control":     true,
 	"response_format":   true,
 	"encoding_format":   true,
+	"tool_choice":       true,
+	"author":            true,
 }
 
 // InspectAndSanitize strictly parses JSON (rejecting duplicate object keys and trailing garbage,
@@ -71,8 +111,10 @@ func InspectAndSanitize(rawJSON []byte, eng *detector.Engine, opts Options) ([]b
 		RedactedCategories: make(map[string]int),
 		DivertCategories:   make(map[string]int),
 		ShadowCategories:   make(map[string]int),
+		BlockContexts:      make(map[string]int),
+		UnknownVocabPassed: make(map[string]int),
 	}
-	mutatedRoot := walkNode(root, "", false, false, eng, opts, res)
+	mutatedRoot := walkNode(root, "", false, false, nil, eng, opts, res)
 	if len(res.BlockFindings) > 0 {
 		return nil, res, nil
 	}
@@ -138,14 +180,14 @@ func rehydrateNode(node any, parentKey string, insideThinking bool, insideUserDa
 	}
 }
 
-func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, eng *detector.Engine, opts Options, res *WalkResult) any {
+func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, payload *payloadCtx, eng *detector.Engine, opts Options, res *WalkResult) any {
 	switch v := node.(type) {
 	case string:
 		// If this is a JSON-encoded tool argument string (OpenAI tool_calls[].function.arguments),
 		// parse and inspect/sanitize the inner JSON AST so escapes & key=value context are caught!
 		if parentKey == "arguments" && looksLikeJSONObjectOrArray(v) {
 			if inner, err := decodeStrictJSON([]byte(v)); err == nil {
-				mutInner := walkNode(inner, "", readOnly, true, eng, opts, res)
+				mutInner := walkNode(inner, "", readOnly, true, nil, eng, opts, res)
 				if len(res.BlockFindings) > 0 {
 					return v
 				}
@@ -157,7 +199,7 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 				}
 			}
 		}
-		return processString(v, parentKey, readOnly, eng, opts, res)
+		return processString(v, parentKey, readOnly, payload, eng, opts, res)
 
 	case json.Number:
 		// Scan JSON numbers (including key=value context like {"ssn": 412345678, "card": 4532...})
@@ -200,7 +242,7 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 
 	case []any:
 		for i, item := range v {
-			v[i] = walkNode(item, parentKey, readOnly, insideUserData, eng, opts, res)
+			v[i] = walkNode(item, parentKey, readOnly, insideUserData, nil, eng, opts, res)
 		}
 		return v
 
@@ -219,6 +261,8 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 		origText, _ := v["text"].(string)
 
 		isToolSchemaDef := parentKey == "tools" || parentKey == "function" ||
+			parentKey == "functions" || parentKey == "tool_choice" ||
+			parentKey == "function_call" || parentKey == "author" ||
 			parentKey == "functionCall" || parentKey == "functionResponse" || parentKey == "functionDeclarations"
 
 		// Deterministic sorted key traversal preserves prompt caching & token numbering stability.
@@ -245,11 +289,28 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 				childUserData = true
 			}
 
-			if !childUserData {
-				if immutableProtocolKeys[k] {
+			// Protocol fields fail closed wherever they nest —
+			// metadata, input, arguments, functions, tool_choice,
+			// author included. Core protocol keys (model/role/type/
+			// tool_choice/author/...) are read-only even inside
+			// user-data containers: redacting them would corrupt the
+			// field, forwarding raw leaks, so findings block.
+			// Opaque keys (signature/encrypted_content) and name/id
+			// are read-only in protocol context (typed envelope,
+			// protocol container, or outside user data) but remain
+			// redactable user data inside tool input/arguments
+			// objects with no protocol envelope.
+			switch {
+			case k == "signature" || k == "encrypted_content":
+				if !childUserData || blockType != "" {
 					childReadOnly = true
 				}
-				if (k == "name" || k == "id") && (isToolSchemaDef || isProtocolEnvelope(v)) {
+			case immutableProtocolKeys[k]:
+				childReadOnly = true
+			case k == "name" || k == "id":
+				if !childUserData || isToolSchemaDef || isProtocolEnvelope(v) ||
+					parentKey == "metadata" || parentKey == "author" ||
+					parentKey == "tool_choice" || parentKey == "functions" {
 					childReadOnly = true
 				}
 			}
@@ -257,7 +318,20 @@ func walkNode(node any, parentKey string, readOnly bool, insideUserData bool, en
 				childReadOnly = true
 			}
 
-			walked := walkNode(val, k, childReadOnly, childUserData, eng, opts, res)
+			// Drop-on-miss: provider opaque reasoning tokens can be JWT-shaped.
+			// Never forward an unverified JWT in signature/encrypted_content;
+			// dropping the field degrades continuity instead of 403ing history.
+			if (k == "signature" || k == "encrypted_content") && (blockType == "thinking" || blockType == "redacted_thinking" || blockType == "reasoning") {
+				if str, ok := val.(string); ok && detector.IsJWT(str) {
+					delete(v, k)
+					res.Mutated = true
+					res.RedactedCount++
+					res.RedactedRules["opaque_jwt_dropped"]++
+					res.RedactedCategories["secret"]++
+					continue
+				}
+			}
+			walked := walkNode(val, k, childReadOnly, childUserData, payloadForChild(parentKey, v, k), eng, opts, res)
 			if newKey != k {
 				delete(v, k)
 				candidate := newKey
@@ -308,12 +382,29 @@ const (
 
 // classifyFinding applies the single classification rule for one finding, in
 // strict order (the order is the security argument — do not reorder):
+//  0. secret_jwt with a vault session -> reversible redaction (JWT policy:
+//     provider reasoning/history tokens are JWT-shaped; redacting them
+//     keeps sessions working without forwarding the raw token. In
+//     read-only protocol fields, where redaction would corrupt the field,
+//     processString fails closed instead; typed thinking signatures and
+//     reasoning encrypted_content are dropped before scanning. Every
+//     other secret hard-blocks. Without a session/redact set — block_only
+//     and local_only secret checks — JWTs hard-block like other secrets.)
 //  1. BlockSet category -> block (secrets hard-block in every form).
 //  2. Shadow finding in DivertSet -> divert signal (no block, no redact).
 //  3. Shadow finding in RedactSet -> whole-value redaction (no span exists).
 //  4. Direct finding in RedactSet -> span redaction.
 //  5. Otherwise -> ignore.
 func classifyFinding(f detector.Finding, opts Options) findingAction {
+	// JWTs in history are reversibly redacted, never forwarded raw.
+	// This unblocks provider reasoning tokens embedded in text while
+	// keeping every other secret category hard-blocked.
+	if f.RuleID == "secret_jwt" && opts.Session != nil && len(opts.RedactSet) > 0 {
+		if f.FromShadow {
+			return actionShadowRedact
+		}
+		return actionRedact
+	}
 	if opts.BlockSet[f.Category] {
 		return actionBlock
 	}
@@ -332,22 +423,112 @@ func classifyFinding(f detector.Finding, opts Options) findingAction {
 	return actionIgnore
 }
 
-func processString(s string, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) string {
+func processString(s string, parentKey string, readOnly bool, payload *payloadCtx, eng *detector.Engine, opts Options, res *WalkResult) string {
 	if s == "" {
 		return s
 	}
+	// Whole-value data URI in any field (including a payload field
+	// whose data is itself a data URI): header mime scan-and-pass,
+	// header parameter scrub, then textual decode-scan-redact or
+	// binary printable-scan block/divert on the comma payload.
+	if trimmed := strings.TrimSpace(s); strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		return processDataURI(trimmed, parentKey, readOnly, eng, opts, res)
+	}
+	// Inline/source payload data (inlineData.data, source.data):
+	// textual payloads decode-scan-redact, binary payloads
+	// printable-scan block/divert, keyed by sibling mime.
+	if payload != nil {
+		return processPayloadData(s, parentKey, readOnly, payload, eng, opts, res)
+	}
+	// Mime/type/model protocol vocabulary: scan-and-pass inversion.
+	// Known vocabulary passes; unknown clean vocabulary passes and
+	// counts as unknown in audit; a name/entity/email/date/secret
+	// finding blocks. Local-only secret scans keep the plain path.
+	if allowlistEnforced(opts) {
+		switch {
+		case isMimeKey(parentKey):
+			return processVocabValue(s, parentKey, "mime", eng, opts, res)
+		case parentKey == "type":
+			return processVocabValue(s, parentKey, "type", eng, opts, res)
+		case parentKey == "model":
+			return processVocabValue(s, parentKey, "model", eng, opts, res)
+		}
+	}
+	// Embedded data URI in prose: process each token, then plain-scan
+	// the result for surrounding sensitive content.
+	if strings.Contains(strings.ToLower(s), "data:") {
+		if out, handled := processEmbeddedDataURIs(s, parentKey, readOnly, eng, opts, res); handled {
+			if len(res.BlockFindings) > 0 || divertTotal(res) > 0 {
+				return s
+			}
+			return processPlainString(out, parentKey, readOnly, eng, opts, res)
+		}
+	}
+	return processPlainString(s, parentKey, readOnly, eng, opts, res)
+}
 
-	// Case-insensitive data: URI multimodal detection (images, PDFs, audio, video, binary).
-	ls := strings.ToLower(strings.TrimSpace(s))
-	if strings.HasPrefix(ls, "data:image/") ||
-		strings.HasPrefix(ls, "data:application/pdf") ||
-		strings.HasPrefix(ls, "data:audio/") ||
-		strings.HasPrefix(ls, "data:video/") ||
-		strings.HasPrefix(ls, "data:application/octet-stream") {
-		res.HasMultimodal = true
-		res.MultimodalKinds = appendUnique(res.MultimodalKinds, strings.SplitN(ls, ";", 2)[0])
-		// Still scan raw string for secrets in case something was embedded before base64/comma.
-		scanReadOnlyForBlocks(s, eng, opts, res)
+// processEmbeddedDataURIs replaces data: URI tokens embedded in prose
+// with their processed form. Token boundaries are whitespace/quotes/
+// angle brackets; trailing sentence punctuation is preserved.
+func processEmbeddedDataURIs(s, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) (string, bool) {
+	lower := strings.ToLower(s)
+	var b strings.Builder
+	pos := 0
+	handled := false
+	for {
+		i := strings.Index(lower[pos:], "data:")
+		if i < 0 {
+			break
+		}
+		i += pos
+		// Must look like a data URI header: data:[mime][;params],
+		comma := strings.Index(s[i:], ",")
+		if comma < 0 || comma > 256 {
+			pos = i + len("data:")
+			continue
+		}
+		end := i
+		for end < len(s) {
+			c := s[end]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+				c == '"' || c == '\'' || c == '<' || c == '>' {
+				break
+			}
+			end++
+		}
+		token := s[i:end]
+		trailing := ""
+		for len(token) > 0 {
+			c := token[len(token)-1]
+			if c == '.' || c == ';' || c == ')' || c == ']' || c == '}' {
+				// Keep base64 padding and payload braces: only trim
+				// when the token has a comma payload already.
+				if strings.Contains(token, ",") && c != '}' {
+					trailing = string(c) + trailing
+					token = token[:len(token)-1]
+					continue
+				}
+			}
+			break
+		}
+		b.WriteString(s[pos:i])
+		b.WriteString(processDataURI(token, parentKey, readOnly, eng, opts, res))
+		b.WriteString(trailing)
+		pos = end
+		handled = true
+		if len(res.BlockFindings) > 0 || divertTotal(res) > 0 {
+			return s, true
+		}
+	}
+	if !handled {
+		return s, false
+	}
+	b.WriteString(s[pos:])
+	return b.String(), true
+}
+
+func processPlainString(s string, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) string {
+	if s == "" {
 		return s
 	}
 
@@ -365,6 +546,10 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 	//    Classification order (do not reorder — the order is the security argument):
 	//    BlockSet first, then shadow+divert, then shadow+redact, then direct redact.
 	origFindings := eng.Scan(s)
+	if parentKey == "model" {
+		origFindings = filterVocabFindings(s, origFindings)
+	}
+	origFindings = filterMacBrakeKey(parentKey, origFindings)
 	var origRedact []detector.Finding
 	var shadowDivert, shadowRedact bool
 	var shadowCat, shadowRule string
@@ -385,6 +570,7 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 		switch act := classifyFinding(f, opts); act {
 		case actionBlock:
 			res.BlockFindings = append(res.BlockFindings, f)
+			noteBlockContext(res, parentKey)
 		case actionDivert, actionShadowRedact:
 			noteShadow(f, act)
 		case actionRedact:
@@ -421,14 +607,41 @@ func processString(s string, parentKey string, readOnly bool, eng *detector.Engi
 		return s
 	}
 
-	// If the string cannot be redacted (read-only or no session), content
-	// that only exists in shadow form — or that matched only via context —
-	// still fails closed: there is no safe way to forward it to the cloud.
-	if readOnly || opts.Session == nil || len(opts.RedactSet) == 0 {
+	// If the string cannot be redacted (read-only protocol field, no
+	// session, or no redact set), ANY redact-category finding in it fails
+	// closed — direct spans included. Read-only fields (model, role, tool
+	// name/id, signature, encrypted_content, redacted_thinking.data,
+	// cache_control.type, ...) are client-controlled strings, not opaque
+	// payloads: forwarding a name/SSN/JWT raw because the field name is
+	// trusted was the H1/H2 bypass. Redacting in place would corrupt the
+	// protocol field (unknown model/role/tool), so block; legitimate
+	// values produce no finding and pass through untouched. A previously
+	// vaulted value reappearing here also blocks (ReplaceKnown check).
+	// Exception: id-like fields redact in place instead of blocking.
+	// Vault tokens are deterministic per session, so a UUID tool-call id
+	// and its matching tool_result id map to the same token and pairing
+	// survives; rehydration restores the original on response.
+	redactableID := readOnly && redactableIDKeys[parentKey] &&
+		opts.Session != nil && len(opts.RedactSet) > 0
+	if (readOnly && !redactableID) || opts.Session == nil || len(opts.RedactSet) == 0 {
+		blocked := false
+		for _, f := range origRedact {
+			res.BlockFindings = append(res.BlockFindings, f)
+			noteBlockContext(res, parentKey)
+			blocked = true
+		}
 		if shadowRedact {
 			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: shadowRule, Category: shadowCat, Value: s})
+			noteBlockContext(res, parentKey)
+			blocked = true
 		} else if ctxRedactCat != "" {
 			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: ctxRedactRule, Category: ctxRedactCat, Value: s})
+			noteBlockContext(res, parentKey)
+			blocked = true
+		}
+		if !blocked && opts.Session != nil && opts.Session.ReplaceKnown(s) != s {
+			res.BlockFindings = append(res.BlockFindings, detector.Finding{RuleID: "vaulted_value_in_readonly", Category: detector.CatIdentity, Value: s})
+			noteBlockContext(res, parentKey)
 		}
 		return s
 	}
@@ -514,6 +727,7 @@ func processKey(k string, eng *detector.Engine, opts Options, res *WalkResult) s
 		switch act := classifyFinding(f, opts); act {
 		case actionBlock:
 			res.BlockFindings = append(res.BlockFindings, f)
+			noteBlockContext(res, "__key__")
 		case actionDivert, actionShadowRedact:
 			// No span / divert semantics for a key: fail closed.
 			res.BlockFindings = append(res.BlockFindings, f)
@@ -554,6 +768,276 @@ func processKey(k string, eng *detector.Engine, opts Options, res *WalkResult) s
 	return b.String()
 }
 
+// auditContextKeys are parent keys safe to record verbatim in the audit
+// log: fixed protocol/schema vocabulary, never client-chosen identifiers.
+var auditContextKeys = func() map[string]bool {
+	m := map[string]bool{"__key__": true, "__other__": true, "": true}
+	for k := range immutableProtocolKeys {
+		m[k] = true
+	}
+	for _, k := range []string{
+		"name", "id", "content", "text", "thinking", "data", "input", "args",
+		"arguments", "response", "metadata", "messages", "tools", "tool_calls",
+		"function", "functionCall", "functionResponse", "functionDeclarations",
+		"system", "prompt", "summary", "reasoning_content", "output", "result",
+		"description", "title", "value", "key", "url", "path", "source",
+		"media_type", "mimeType", "image_url", "file_url", "audio_url",
+		"inlineData", "inline_data", "fileData", "file_data",
+		"mime_type", "mediaType", "content_type", "contentType", "mime",
+	} {
+		m[k] = true
+	}
+	return m
+}()
+
+const maxBlockContexts = 32
+
+// noteBlockContext records a block finding's parent key for audit counts
+// without ever persisting a client-controlled key: allowlisted protocol
+// keys verbatim, anything else as a truncated SHA-256 plus byte length
+// (correlatable across events, zero content leak, bounded length). The
+// number of distinct contexts per request is capped; overflow buckets
+// into __other__ so audit records stay bounded.
+func noteBlockContext(res *WalkResult, parentKey string) {
+	if res.BlockContexts == nil {
+		res.BlockContexts = make(map[string]int)
+	}
+	key := parentKey
+	if !auditContextKeys[key] {
+		sum := sha256.Sum256([]byte(parentKey))
+		key = "key_sha256_" + hex.EncodeToString(sum[:6]) + "_len" + fmt.Sprint(len(parentKey))
+	}
+	if _, ok := res.BlockContexts[key]; !ok && len(res.BlockContexts) >= maxBlockContexts {
+		key = "__other__"
+	}
+	res.BlockContexts[key]++
+}
+
+var allowedMimeTypes = map[string]bool{
+	"image": true, "application": true, "audio": true, "video": true,
+	"text": true, "font": true, "multipart": true, "message": true,
+	"model": true,
+}
+
+var allowedMimeSubtypes = func() map[string]bool {
+	m := map[string]bool{}
+	for _, t := range strings.Fields("png jpeg jpg gif webp svg+xml tiff bmp x-icon vnd.microsoft.icon heic heif heics heifs avif jxl x-jxl jp2 jpx jpm mj2 x-tga qoi x-qoi vnd.adobe.photoshop xcf vnd.gimp.xcf x-xpixmap x-portable-pixmap x-portable-graymap x-portable-bitmap x-portable-anymap pdf octet-stream json xml plain html csv markdown rtf zip gzip x-tar x-7z-compressed x-bzip2 x-xz x-zstd zstd x-lz4 x-snappy-framed msword vnd.openxmlformats-officedocument.wordprocessingml.document vnd.openxmlformats-officedocument.spreadsheetml.sheet vnd.openxmlformats-officedocument.presentationml.presentation vnd.ms-excel vnd.ms-powerpoint vnd.oasis.opendocument.text vnd.oasis.opendocument.spreadsheet vnd.oasis.opendocument.presentation epub+zip x-mobipocket-ebook postscript x-eps x-tex x-latex x-bibtex dicom fhir+json fhir+xml hl7-v2+er7 mp3 wav x-wav wave vnd.wave ogg opus flac x-flac aac x-aac m4a x-m4a mp4a-latm aiff x-aiff basic midi x-midi amr amr-wb vorbis spx x-speex weba webm mp4 mov avi mkv mpeg quicktime x-m4v 3gpp 3gpp2 mp2t x-flv x-ms-wmv x-ms-asf x-msvideo x-matroska x-mpegurl vnd.apple.mpegurl dash+xml woff woff2 ttf otf sfnt collection vnd.ms-fontobject font-woff font-woff2 x-font-ttf x-font-otf form-data mixed alternative related digest parallel report signed encrypted rfc822 global delivery-status disposition-notification gltf-binary gltf+json stl obj x-ndjson ndjson vnd.api+json ld+json hal+json problem+json problem+xml atom+xml rss+xml xhtml+xml mathml+xml geo+json x-yaml yaml x-python x-java-source x-c x-c++ x-sh x-shellscript javascript ecmascript typescript x-typescript css wasm x-wasm protobuf x-protobuf grpc grpc+proto msgpack x-msgpack cbor bson parquet vnd.apache.parquet avro x-avro vnd.apache.arrow.file vnd.apache.arrow.stream sqlite x-sqlite3 vnd.sqlite3 x-iso9660-image x-apple-diskimage x-debian-package x-rpm calendar vcard x-vcard directory x-www-form-urlencoded pkcs7-mime pkcs7-signature pgp-encrypted pgp-signature x-pkcs12 pkcs8 x-x509-ca-cert x-pem-file tab-separated-values x-tsv x-markdown") {
+		m[t] = true
+	}
+	return m
+}()
+
+// SanitizeMimeKind keeps a client-supplied mime type audit-safe via
+// strict type/subtype allowlists: application/x-<slug> collapses to
+// application/other, unknown types to <redacted>, parameters dropped.
+// Exported so the proxy audit sanitizer shares the same allowlist.
+func SanitizeMimeKind(mt string) string {
+	l := strings.ToLower(strings.TrimSpace(mt))
+	if i := strings.Index(l, ";"); i >= 0 {
+		l = strings.TrimSpace(l[:i])
+	}
+	typ, subtype, ok := strings.Cut(l, "/")
+	if !ok || !allowedMimeTypes[typ] {
+		return "<redacted>"
+	}
+	if !allowedMimeSubtypes[subtype] && !knownMimeSubtypesExtra[subtype] {
+		return typ + "/other"
+	}
+	return typ + "/" + subtype
+}
+
+func sanitizeMimeKind(mt string) string { return SanitizeMimeKind(mt) }
+
+// allowlistEnforced reports whether scan-and-pass vocabulary and
+// payload handling apply: sanitizing (cloud) options only. The
+// local_only secret scan (BlockSet only, no redact set) must not
+// block local multimodal or domain type values that never leave the
+// machine; binary/textual payloads are still secret-scanned there.
+func allowlistEnforced(opts Options) bool {
+	return len(opts.RedactSet) > 0 || opts.BlockSet[detector.CatIdentity] ||
+		opts.BlockSet["person"]
+}
+
+func isMimeKey(k string) bool {
+	switch k {
+	case "media_type", "mimeType", "mime_type", "mediaType",
+		"content_type", "contentType", "mime":
+		return true
+	}
+	return false
+}
+
+// bareContentKinds are non-mime content_type values some APIs use.
+var bareContentKinds = map[string]bool{
+	"text": true, "image": true, "audio": true, "video": true,
+	"document": true, "file": true, "json": true, "xml": true,
+	"html": true, "markdown": true, "csv": true, "pdf": true,
+	"base64": true, "url": true,
+}
+
+// payloadForChild reports whether map child k is an inline/source
+// payload string (inlineData.data, source.data, input_audio.data,
+// b64_json, ...) and, if so, its sibling mime + encoding. A generic
+// tool-input {"data": "..."} with no mime/format sibling is ordinary
+// user data and returns nil.
+func payloadForChild(parentKey string, m map[string]any, k string) *payloadCtx {
+	switch k {
+	case "b64_json", "base64_data", "image_data", "audio_data", "file_data":
+		return &payloadCtx{mime: "application/octet-stream", encoding: "base64", explicitBase64: true}
+	}
+	if k != "data" {
+		return nil
+	}
+	mime := ""
+	for _, mk := range []string{"mimeType", "mime_type", "media_type", "mediaType", "content_type", "contentType", "mime"} {
+		if v, ok := m[mk].(string); ok && strings.TrimSpace(v) != "" {
+			mime = strings.ToLower(strings.TrimSpace(strings.SplitN(v, ";", 2)[0]))
+			break
+		}
+	}
+	typ, _ := m["type"].(string)
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	format, _ := m["format"].(string)
+	format = strings.ToLower(strings.TrimSpace(format))
+	switch {
+	case mime != "":
+		enc := ""
+		switch {
+		case typ == "base64" || parentKey == "inlineData" || parentKey == "inline_data":
+			enc = "base64"
+		case typ == "text" || typ == "plain":
+			enc = "plain"
+		case isBinaryMime(mime):
+			enc = "base64"
+		}
+		return &payloadCtx{mime: mime, encoding: enc, explicitBase64: typ == "base64"}
+	case parentKey == "inlineData" || parentKey == "inline_data":
+		return &payloadCtx{mime: "application/octet-stream", encoding: "base64"}
+	case parentKey == "source" && (typ == "base64" || typ == "text"):
+		if typ == "text" {
+			return &payloadCtx{mime: "text/plain", encoding: "plain"}
+		}
+		return &payloadCtx{mime: "application/octet-stream", encoding: "base64", explicitBase64: true}
+	case format != "":
+		return &payloadCtx{mime: "audio/" + format, encoding: "base64"}
+	case parentKey == "input_audio" || typ == "input_audio":
+		return &payloadCtx{mime: "audio/wav", encoding: "base64"}
+	}
+	return nil
+}
+
+// scrubDataURIParams redacts (or, in read-only/no-session contexts,
+// blocks on) sensitive values in data-URI header parameters:
+// data:image/png;name=Jane Public;base64,... and percent-encoded or
+// email parameter values never forward raw. The payload after the
+// first comma is untouched (already block-scanned by the caller).
+func scrubDataURIParams(s, parentKey string, readOnly bool, eng *detector.Engine, opts Options, res *WalkResult) string {
+	comma := strings.Index(s, ",")
+	if comma < 0 {
+		return s
+	}
+	header, rest := s[:comma], s[comma:]
+	if !strings.Contains(header, ";") {
+		return s
+	}
+	if res.DivertCategories == nil {
+		res.DivertCategories = make(map[string]int)
+	}
+	if res.ShadowCategories == nil {
+		res.ShadowCategories = make(map[string]int)
+	}
+	// Block-category scan over the whole header first.
+	for _, f := range eng.Scan(header) {
+		if classifyFinding(f, opts) == actionBlock {
+			res.BlockFindings = append(res.BlockFindings, f)
+			noteBlockContext(res, parentKey)
+		}
+	}
+	if len(res.BlockFindings) > 0 {
+		return s
+	}
+	canRedact := !readOnly && opts.Session != nil && len(opts.RedactSet) > 0
+	segs := strings.Split(header, ";")
+	changed := false
+	for i := 1; i < len(segs); i++ {
+		seg := segs[i]
+		if seg == "" || seg == "base64" {
+			continue
+		}
+		key, val, hasEq := strings.Cut(seg, "=")
+		target := seg
+		if hasEq {
+			target = val
+		}
+		var redactCat, redactRule string
+		divert := false
+		for _, f := range eng.Scan(target) {
+			switch classifyFinding(f, opts) {
+			case actionBlock:
+				res.BlockFindings = append(res.BlockFindings, f)
+				noteBlockContext(res, parentKey)
+			case actionDivert:
+				res.DivertCategories[f.Category]++
+				divert = true
+			case actionShadowRedact, actionRedact:
+				if redactCat == "" {
+					redactCat, redactRule = f.Category, f.RuleID
+				}
+			}
+		}
+		// Parameter name itself can carry PII (jane_public=x).
+		if hasEq {
+			for _, f := range eng.Scan(key) {
+				switch classifyFinding(f, opts) {
+				case actionBlock:
+					res.BlockFindings = append(res.BlockFindings, f)
+					noteBlockContext(res, parentKey)
+				case actionDivert:
+					res.DivertCategories[f.Category]++
+					divert = true
+				case actionRedact, actionShadowRedact:
+					// Sensitive key tokenizes the whole segment even
+					// when the value is also sensitive; otherwise the
+					// key forwards raw beside the value token.
+					redactCat, redactRule = f.Category, f.RuleID
+					target = seg
+					hasEq = false
+				}
+			}
+		}
+		if len(res.BlockFindings) > 0 {
+			return s
+		}
+		if divert {
+			return s // caller routes original to local backend
+		}
+		if redactCat == "" {
+			continue
+		}
+		if !canRedact {
+			res.BlockFindings = append(res.BlockFindings,
+				detector.Finding{RuleID: redactRule, Category: redactCat, Value: target})
+			noteBlockContext(res, parentKey)
+			return s
+		}
+		tok := opts.Session.GetOrCreate(redactCat, target)
+		if hasEq {
+			segs[i] = key + "=" + tok
+		} else {
+			segs[i] = tok
+		}
+		res.RedactedCount++
+		res.RedactedRules[redactRule]++
+		res.RedactedCategories[redactCat]++
+		res.Mutated = true
+		changed = true
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(segs, ";") + rest
+}
+
 func detectMultimodal(m map[string]any, res *WalkResult) {
 	if t, ok := m["type"].(string); ok {
 		switch strings.ToLower(t) {
@@ -571,11 +1055,15 @@ func detectMultimodal(m map[string]any, res *WalkResult) {
 	}
 	if mt, ok := m["mimeType"].(string); ok && !strings.HasPrefix(strings.ToLower(mt), "text/") {
 		res.HasMultimodal = true
-		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "mimeType:"+mt)
+		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "mimeType:"+sanitizeMimeKind(mt))
 	}
 	if mt, ok := m["media_type"].(string); ok && !strings.HasPrefix(strings.ToLower(mt), "text/") {
 		res.HasMultimodal = true
-		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "media_type:"+mt)
+		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "media_type:"+sanitizeMimeKind(mt))
+	}
+	if mt, ok := m["mime_type"].(string); ok && !strings.HasPrefix(strings.ToLower(mt), "text/") {
+		res.HasMultimodal = true
+		res.MultimodalKinds = appendUnique(res.MultimodalKinds, "mime_type:"+sanitizeMimeKind(mt))
 	}
 	if src, ok := m["source"].(map[string]any); ok {
 		if st, ok := src["type"].(string); ok && (st == "url" || st == "base64" || st == "file") {

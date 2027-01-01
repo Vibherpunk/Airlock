@@ -286,6 +286,12 @@ func NormalizeForScan(s string) string {
 			b.WriteByte('0' + byte((r-0x1D7CE)%10))
 		case r == '\u2010' || r == '\u2011' || r == '\u2012' || r == '\u2013' || r == '\u2014' || r == '\u2212':
 			b.WriteByte('-')
+		case r == '\u2018' || r == '\u2019' || r == '\u201a' || r == '\u201b' || r == '\u2032':
+			// Curly single quotes are apostrophe slug separators
+			// in the shadow copy (jane\u2019public).
+			b.WriteByte('\'')
+		case r == '\u201c' || r == '\u201d' || r == '\u201e' || r == '\u201f' || r == '\u2033':
+			b.WriteByte('"')
 		case unicode.IsSpace(r) && r != '\n' && r != '\r' && r != '\t':
 			b.WriteByte(' ')
 		default:

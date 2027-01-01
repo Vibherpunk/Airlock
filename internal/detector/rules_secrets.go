@@ -1,6 +1,8 @@
 package detector
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -96,17 +98,22 @@ func secretRules() []regexRule {
 			group:    1,
 		},
 		{
+			// JWT incl. short signature (<16), alg:none with empty
+			// signature (trailing dot), and empty payload (e30 = {}).
+			// Validator decodes header/payload so dotted lookalikes
+			// without a JSON alg header do not fire.
 			id:       "secret_jwt",
 			category: CatSecret,
-			re:       regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,})(?:$|[^A-Za-z0-9_-])`),
+			re:       regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])((?:eyJ[A-Za-z0-9_-]{4,}|e30)\.(?:eyJ[A-Za-z0-9_-]{2,}|e30)\.[A-Za-z0-9_-]*={0,2})(?:$|[^A-Za-z0-9_=-])`),
 			group:    1,
+			validate: func(val, _ string) bool { return IsJWT(val) },
 		},
 		{
 			id:       "secret_credential_uri",
 			category: CatSecret,
 			// Supports DB URIs, empty username (redis://:pass@host), HTTP/SFTP/SMTP credential URIs, and '@' inside passwords.
-			re:       regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|https?|sftp|ftp|smtps?)://[^\s'"<>:@/]*:([^\s'"<>/]{4,})@[^\s'"<>/@]+`),
-			group:    1,
+			re:    regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|https?|sftp|ftp|smtps?)://[^\s'"<>:@/]*:([^\s'"<>/]{4,})@[^\s'"<>/@]+`),
+			group: 1,
 			validate: func(pass, _ string) bool {
 				return !isPlaceholderValue(pass) && !strings.HasPrefix(pass, "$")
 			},
@@ -214,4 +221,61 @@ func hasMixedSecretClasses(s string) bool {
 		}
 	}
 	return classes >= 3
+}
+
+// IsJWT reports whether s is a JWT-shaped token: base64url header JSON
+// carrying an "alg" string, base64url payload JSON object (possibly the
+// empty object e30), and a signature segment of any length including
+// empty (alg:none). Used by the detector rule and by the schema walker's
+// typed-opaque drop so both agree on short/unsigned forms.
+func IsJWT(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, seg := range parts {
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+				c == '-' || c == '_' || c == '=') {
+				return false
+			}
+		}
+	}
+	header, ok := decodeJWTSegment(parts[0])
+	if !ok {
+		return false
+	}
+	var hdr map[string]any
+	if json.Unmarshal(header, &hdr) != nil {
+		return false
+	}
+	alg, ok := hdr["alg"].(string)
+	if !ok || alg == "" {
+		return false
+	}
+	payload, ok := decodeJWTSegment(parts[1])
+	if !ok {
+		return false
+	}
+	var pl map[string]any
+	if json.Unmarshal(payload, &pl) != nil {
+		return false
+	}
+	return true
+}
+
+func decodeJWTSegment(seg string) ([]byte, bool) {
+	if seg == "" {
+		return nil, false
+	}
+	padded := strings.TrimRight(seg, "=")
+	if rem := len(padded) % 4; rem != 0 {
+		padded += strings.Repeat("=", 4-rem)
+	}
+	b, err := base64.URLEncoding.DecodeString(padded)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }

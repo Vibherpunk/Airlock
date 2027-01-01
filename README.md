@@ -12,12 +12,12 @@ Airlock routes traffic automatically with **`auto` (System 1) mode** as the defa
 
 | Workflow | Default mode | Cloud egress | Behavior |
 | --- | --- | --- | --- |
-| `coding`, `personal` | `auto` | Automatic per-turn | Hard-blocks live credentials (`secret`, `403`). Silently diverts sensitive domains (`identity`, `health`, `finance`, multimodal, or optional `enable_system1_router` `oMLX` classification) to local `oMLX` (auto-translating `/v1/responses` → `/v1/chat/completions`). Sanitizes & restores remaining PII, entities, cards, accounts, and paths on cloud egress. |
-| `accounting-cloud`, `personal-cloud` | `cloud_gated` | Allowed after sanitization | Hard-blocks live secrets (`secret`) and multimodal (`403`). Reversibly sanitizes PII, typed entities (`entity`, `person`, `org`, `product`, `project`, `address`), paths, identity, health, finance, cards/accounts, heuristic high-entropy strings, and `KEY=value` assignments in the encrypted vault, restoring them locally on response. |
+| `coding`, `personal` | `auto` | Automatic per-turn | Hard-blocks live credentials (`secret`, `403`; JWTs excepted, see JWT policy). Silently diverts sensitive domains (`identity`, `health`, `finance`, multimodal, or optional `enable_system1_router` `oMLX` classification) to local `oMLX` (auto-translating `/v1/responses` → `/v1/chat/completions`). Sanitizes & restores remaining PII, entities, cards, accounts, and paths on cloud egress. |
+| `accounting-cloud`, `personal-cloud` | `cloud_gated` | Allowed after sanitization | Hard-blocks live secrets (`secret`; JWTs excepted, see JWT policy) and multimodal (`403`). Reversibly sanitizes PII, typed entities (`entity`, `person`, `org`, `product`, `project`, `address`), paths, identity, health, finance, cards/accounts, heuristic high-entropy strings, and `KEY=value` assignments in the encrypted vault, restoring them locally on response. |
 | `accounting`, `finance`, `health`, `identity` (or `/local/` provider) | `local_only` | Blocked | Routes exclusively to the local loopback backend (`127.0.0.1:8000`, oMLX) so direct QBO/ledger/medical MCP tool calls never leave the machine. Hard-blocks live secrets. Fails closed with HTTP `503` if local inference is down. |
 | Any workflow set to `block_only` | `block_only` (opt-in) | Allowed if clean | Disables redaction and rejects any request matching either `block_categories` or `redact_categories` with HTTP `403`. |
 
-On every `cloud_gated` request, hard-block content rules run before an upstream socket opens, so a prompt containing a live Stripe key, AWS key, PEM, or JWT returns `403`, while PII, financials, health records, identity docs, `.env` assignments, and heuristic strings are reversibly sanitized so cloud models never ingest raw confidential values and multi-turn agent sessions keep working.
+On every `cloud_gated` request, hard-block content rules run before an upstream socket opens, so a prompt containing a live Stripe key, AWS key, or PEM returns `403`; a JWT in ordinary text is reversibly redacted (see JWT policy below), while PII, financials, health records, identity docs, `.env` assignments, and heuristic strings are reversibly sanitized so cloud models never ingest raw confidential values and multi-turn agent sessions keep working.
 
 ## Why a local gate instead of Tinfoil or RedPill
 
@@ -29,7 +29,7 @@ TEE hosts can only serve open-weight models loaded into their enclaves (Llama, D
 
 ### Credential leaks
 
-A TEE does not stop an agent from sending an `.env` dump, a database URI, or an API key in an outbound prompt. Airlock returns HTTP `403` on format-specific outbound credentials (provider keys, PEMs, JWTs) and reversibly redacts generic `KEY=value` credential assignments so raw values never leave the host. (Local harnesses can still read local files into their own transcripts before calling Airlock; Airlock enforces the HTTP egress boundary.)
+A TEE does not stop an agent from sending an `.env` dump, a database URI, or an API key in an outbound prompt. Airlock returns HTTP `403` on format-specific outbound credentials (provider keys, PEMs) and reversibly redacts JWTs and generic `KEY=value` credential assignments so raw values never leave the host. (Local harnesses can still read local files into their own transcripts before calling Airlock; Airlock enforces the HTTP egress boundary.)
 
 ### Network egress and local hardware
 
@@ -124,7 +124,9 @@ flowchart TD
 
 ### Hard-block format-specific credentials, sanitize confidential data
 
-Airlock never vaults or tokenizes format-specific credentials (`secret`: provider keys like `sk_live_`, `ghp_`, AWS, PEMs, JWTs)—those always hard-block (`403`). Rehydrating a live provider secret turns indirect prompt injection into exfiltration if an agent echoes it into a shell tool. Keep credentials in environment variables or a secret manager and pass variable names like `$STRIPE_KEY` to agents.
+Airlock never vaults or tokenizes format-specific credentials (`secret`: provider keys like `sk_live_`, `ghp_`, AWS, PEMs)—those always hard-block (`403`). Rehydrating a live provider secret turns indirect prompt injection into exfiltration if an agent echoes it into a shell tool. Keep credentials in environment variables or a secret manager and pass variable names like `$STRIPE_KEY` to agents.
+
+**JWT policy (exception):** JWTs are reversibly redacted, not hard-blocked, when a vault session exists. Provider reasoning/history tokens are JWT-shaped, and hard-blocking them breaks multi-turn sessions; redaction keeps the raw token off the wire and restores it locally on response. The exception covers all JWTs in ordinary text regardless of issuer — including a real auth token pasted into a prompt, which is vaulted and rehydrated rather than hard-blocked; that trade is accepted explicitly, not narrow by provenance. The field-location boundary is narrow: a JWT (or any redact-category value — person name, SSN, …) in a read-only protocol field (`model`, `role`, tool `name`, `signature`, `encrypted_content`, `redacted_thinking.data`, `cache_control.type`, …) fails closed with `403`, because redacting there would corrupt the field and forwarding raw would leak; legitimate model/role/tool names produce no finding and pass untouched. Correlation ids (`id`, `tool_call_id`, `tool_use_id`, `call_id`) redact in place — deterministic vault tokens preserve tool-call pairing. A JWT in a typed thinking `signature` or reasoning `encrypted_content` is dropped rather than forwarded. In `block_only` mode and `local_only` secret checks (no vault session), JWTs hard-block like other secrets.
 
 To allow all workflows (including `finance`, `accounting`, `health`, `identity`, and `personal`) to work safely with cloud models without breaking harnesses, `cloud_gated` workflows reversibly sanitize PII (`pii_contact`), configured entities (`entity`), sensitive paths (`path`), identity docs (`identity`), health/PHI (`health`), financial data (`finance`, `finance_card`, `finance_account`), generic `KEY=value` assignments (`secret_assignment`), and high-entropy heuristics (`secret_heuristic`)—replacing them with `AIRLOCK_*` tokens outbound and restoring them locally on response.
 
@@ -134,11 +136,17 @@ Multiplying `$`-prefixed numbers by a session scalar inside an HTTP proxy leaks 
 
 ### Strict JSON AST inspection
 
-`InspectAndSanitize` rejects duplicate JSON keys at the top level and preserves 64-bit integers with `json.Number`. It scans object keys, numeric values, and `key=value` pairs for hard-block categories (catching `{"aws_secret_access_key": "..."}`, `{"mrn": "99482104"}`, and `{"resourceType": "Patient"}`), and parses stringified JSON inside OpenAI `tool_calls[].function.arguments`. Shadow scans (Unicode `Cf` stripping, lossy `%XX` decoding, and base64 decoding up to the first and last 64 KiB of large blobs) trigger hard-block rules; obfuscated redact-category strings (`pii_contact`, `entity`, `path`, `identity`, `health`, `finance`, `finance_card`, `finance_account`, `secret_heuristic`, `secret_assignment`) are not redacted via shadow offsets.
+`InspectAndSanitize` rejects duplicate JSON keys at the top level and preserves 64-bit integers with `json.Number`. It scans object keys, numeric values, and `key=value` pairs for hard-block categories (catching `{"aws_secret_access_key": "..."}`, `{"mrn": "99482104"}`, and `{"resourceType": "Patient"}`), and parses stringified JSON inside OpenAI `tool_calls[].function.arguments`. Shadow scans (Unicode `Cf` stripping, lossy `%XX` decoding bounded at 8 nested levels, and base64 decoding up to the first and last 64 KiB of large blobs) cover every policy category, including `person`/`pii_contact`/`entity`/`org`/`address`: a base64-encoded name, email, or phone whole-value redacts (or diverts/blocks per workflow policy) instead of forwarding a decodable suffix. Bracketed/word-form emails (`jane [at] acme [dot] io`, `jane(at)acme.io`, `jane at mail dot acme dot guru` with subdomains and any alphabetic IANA-ish TLD — `zip`/`mov`/`ing`/`phd`/`foo`/`meme`/`prof` included — gated by the prose brake, not a TLD allowlist; a non-lexicon mailbox local such as `marcus at acme dot io` counts, while `meet at noon dot museum` stays clean), name slugs joined by any of `-._/+~:;|\=&#@*,()[]{}<>!?%^$` plus backtick, apostrophe, and double quote (curly quote forms shadow-normalize to the same separators), including across a mime `;` parameter boundary; a configured custom entity matches across the same separator class (``zorblax`holdings``, `zorblax'holdings`, `zorblax"holdings`), hex-encoded PII (the decoded form gets a full detector rescan, so decoded bracketed-email, reversed-name, slug, custom-entity, and DOB forms all count), hyphen/dotted MACs, unhyphenated UUIDs, leading-zero and hex-octet IPv4, and digit-stream SSN/phone numbers separated by any of `[\s\-._/\\|:;,()\[\]{}+~*]` are masked as direct spans. Bare DOB masking is bounded dynamically to [1900, today] with a rolling two-digit-year pivot, so future scheduling dates pass and the bound never ages out; a dated model ID (`gpt-4.1-2025-04-14`) is exempt only when its suffix year is at least 2020 and inside the rolling current-7 window, its prefix starts with a letter and carries a digit or separator, and it carries no name slug or person-record label (`user-1-…`, `account-1-…`, `customer1-…`, `patient1-…`, `dob1-…` never exempt). Two-digit-year DOBs mask in slash, dash, and dot forms (`7/19/84`, `7-19-84`, `7.19.84`) with version-shape brakes (`ernie-4.5-21b`, `version 4.1.2025`, dotted quad chains pass). YMD/DMY/MDY DOBs with a four-digit year mask in single- or double-digit month/day and any mix of `-`/`/`/`.`/`_`/space separators (`1984_7_19`, `1984.7.19`, `1984-07_19`, `1984-07 19`, `19_7_1984`, `7.19.1984`), as do YY-MM-DD (`84-07-19`), underscore (`7_19_84`), and spaced (`7 19 84`, `1984 7 19`) forms, labeled or bare, with brakes for version/build/section/order/page labels, quantity units, longer number runs, and both-single-digit version shapes (`build 84-07-19`, `order 7 19 84 items`, `v4_1_2025`, `version 19_7_1984`, `version_1984-07_19` pass). A rejected overlapping date window never swallows a real DOB that starts inside it: `gpt-4.1-1984-07-19` (and the `claude-3.5-…`/`llama-3.3-…` family) blocks in the model field and redacts in text, because the old suffix year earns no dated-model exemption. The same holds for underscore, dot, single-digit, and mixed-separator suffixes (`gpt-4.1_1984_07_19`, `gpt-4.1.1984.7.19`, `gpt-4.1_19_7_1984`, `gpt-4.1-1984-07_19`); the recent-year forms in the same shapes (`gpt-4.1_2025_04_14`, `gpt-4.1.2025.4.14`, `gpt-4.1-2025_04-14`) are dated model IDs and pass. Metasyntactic placeholder code (`foo(bar,baz)`) is not a person pair.
+
+### Protocol vocabulary scan-and-pass; data-URI and inline payloads
+
+Mime, `type`, and `model` fields are scan-and-pass, not allowlist-or-block: known vocabulary passes (`application/vnd.github+json`, docker/OCI manifest types, `application/vnd.google-apps.*`, Office Open XML types such as `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/x-parquet`, `text/x-go`, `Qwen/Qwen2.5-Coder-32B-Instruct`, `minimax/minimax-m2`, `baidu/ernie-4.5-21b-a3b`, domain types such as `credit-card`/`date-time` in tool input), unknown-but-clean vocabulary passes too (including `vnd.*`/`x-*` subtypes such as `application/vnd.zorblax-thing` and `+json`/`+xml`/`+zip` structured suffixes with clean tokens), and a value blocks only on a sensitive finding — name slug (mime values are scanned whole, parameters included, so `application/x-jane;public` blocks), custom entity (including slug form: a configured `Zorblax Holdings` blocks as `zorblax-holdings` in model/type/mime), email, date/DOB, SSN, secret, or another policy category. Unknown values that pass are counted in audit by kind (`unknown_vocab_passed_mime`/`_type`/`_model`) and mime kinds audit-collapse to `type/other`; the values themselves never enter the log.
+
+Data URIs and `inlineData.data`/`source.data` payloads are decoded and scanned by sibling mime: textual payloads (`text/*`, `image/svg+xml`, `+json`, `+xml`, CSV, and other text-shaped subtypes) decode in full, redact in the decoded form, and re-encode in the original encoding (base64/percent/plain), with clean payloads forwarding byte-for-byte; binary payloads (image/audio/video/font/model, PDF, archives, octet-stream) have their printable strings (ASCII/UTF-8 and UTF-16 runs) and encoded forms inside them (base64/hex/percent blobs, including magic-prefix-glued blobs) scanned, and a sensitive finding blocks — or diverts to the local backend on auto workflows that divert multimodal. Header parameters (`name=`, `filename=`) are scrubbed as before, and a name split across a data-URI header `;` boundary blocks. Base64 payloads get strict decode validation (alphabet, padding, canonical trailing bits) plus a raw scan: plain text in an `inlineData` field (`text/plain` data `Jane Public`) is raw-scanned and redacted instead of leniently decoding to gibberish and forwarding, while explicitly declared base64 (data-URI `;base64`, `source` type `base64`) with a non-base64 payload fails closed.
 
 ### Thinking, reasoning, and tool blocks are scrubbed like text
 
-Airlock reversibly sanitizes every message content type — text, `thinking`, reasoning summaries/`reasoning_content`, `tool_use` input, `tool_result`, function-call arguments/output, and Gemini thought/function parts — plus object keys containing PII (renamed to vault tokens and restored on rehydration). If a thinking block is mutated, its now-invalid cryptographic `signature` is dropped rather than forwarded; unmutated thinking keeps its signature. `redacted_thinking.data` and `encrypted_content` are provider-encrypted opaque payloads with no plaintext to scrub; they are still secret-scanned. Person names are masked across case, reversed, hyphenated, accented, Mc/Mac/O'Brien, middle-name/initial, whitespace-split, labeled-single, and snake_case/camelCase-key forms, with an accounting/business stoplist (Accounts Payable, General Ledger, …) against false positives; bare DOB, dotted/bare SSN, bare/dotted phone, lowercase addresses, and PO Boxes are masked too. Secrets remain hard-blocked in every block type.
+Airlock reversibly sanitizes every message content type — text, `thinking`, reasoning summaries/`reasoning_content`, `tool_use` input, `tool_result`, function-call arguments/output, and Gemini thought/function parts — plus object keys containing PII (renamed to vault tokens and restored on rehydration). If a thinking block is mutated, its now-invalid cryptographic `signature` is dropped rather than forwarded; unmutated thinking keeps its signature. `redacted_thinking.data` and `encrypted_content` are provider-encrypted opaque payloads with no plaintext to scrub; they are still scanned, and redact-category content found there fails closed rather than forwarding raw (field names are client-controlled, not proof of opacity). Person names are masked across case, reversed, hyphenated, accented, Mc/Mac/O'Brien, middle-name/initial, whitespace-split, labeled-single, and snake_case/camelCase-key forms, with an accounting/business stoplist (Accounts Payable, General Ledger, …) against false positives; bare DOB, dotted/bare SSN, bare/dotted phone, lowercase addresses, and PO Boxes are masked too. Secrets remain hard-blocked in every block type, except JWTs in ordinary text, which are reversibly redacted (see JWT policy above).
 
 ### Event-block SSE & fuzzy rehydration
 
@@ -158,7 +166,7 @@ Airlock binds strictly to loopback (`127.0.0.1`, `localhost`, or `::1`), rejects
 
 ### Metadata-only audit log
 
-`~/.local/state/airlock/audit.jsonl` (`0600`) records timestamps, allowlisted harness/workflow/provider labels, mode, normalized path category, action, rule and category counts, multimodal kinds, HTTP status, and latency. Bodies, query strings, secrets, and PII are never written to disk.
+`~/.local/state/airlock/audit.jsonl` (`0600`) records timestamps, allowlisted harness/workflow/provider labels, mode, normalized path category, action, rule and category counts, multimodal kinds, HTTP status, and latency. Client-controlled strings never enter the log verbatim: block-context parent keys are allowlisted protocol vocabulary or a truncated SHA-256 plus length (distinct contexts capped per request), audit rule/category/multimodal keys are shape-checked and hashed if non-conforming, and unknown-but-clean mime/type/model vocabulary is counted by kind (`unknown_vocab_passed_*`) with mime kinds collapsed to `type/other`. Bodies, query strings, secrets, and PII are never written to disk.
 
 ## Quick start
 
@@ -228,6 +236,47 @@ airlock sanitize-table \
 
 Other subcommands: `airlock serve [--config path]`, `airlock ui [--config path]` (opens the local control panel at `http://127.0.0.1:8440/ui` in Brave Browser to toggle Airlock on/off, enable/disable providers, set models, cloud `reasoning_effort`, local oMLX thinking budget, and workflow modes), `airlock doctor [--config path]`, and `airlock version`.
 
+## Contributor (trainable) lanes
+
+Airlock can front a trainable Contributor lane: requests pass through the
+same detector, vault, and audit pipeline before egress, and placeholders are
+rehydrated locally on the response. What the detector catches never reaches
+the provider in raw form: person names (case, reversed, hyphenated, accented,
+slug, and labeled forms), emails (including bracketed and word-form), phones,
+SSNs (dashed, dotted, bare, and digit-stream), dates of birth, addresses and
+PO Boxes, account/routing and card numbers, bare IPv4/IPv6, UUIDs and MACs,
+custom entities (rosters and orgs imported via `custom_entities`), and
+obfuscated forms (base64, hex, percent-encoding, Unicode homoglyphs, spaced
+digits, nested/stringified JSON, tool arguments, thinking blocks, data URIs
+and inline payloads). Format-specific live credentials hard-block with
+`403`; JWTs in ordinary text are reversibly redacted, JWTs or other
+redact-category values in read-only protocol fields (`model`, `role`, tool
+`name`, `signature`, `encrypted_content`) fail closed, and correlation ids
+redact deterministically so tool-call pairing survives. The audit log is
+metadata-only: client-controlled strings are allowlisted or hashed, never
+logged verbatim. Scanning is parallel (bounded worker pool) with an
+exact-result cache and singleflight coalescing, so resent conversation
+history does not rescan at full cost every turn.
+
+**This is masking, not a hard gate.** Anything the detector misses reaches
+the provider raw, and on a trainable lane whatever reaches the provider may
+be retained and trained on. Documented residuals are listed under
+[Masking limits](#masking-limits-documented-accepted) below: both-dictionary
+names with no anchor, bare single lowercase names, unknown-head
+reidentification, image pixels/OCR, compressed archive contents, and deeply
+nested encodings among them. Import known rosters and orgs as custom
+entities to close the open-class name gap, keep client-confidential work on
+`local_only` unless the residual risk is explicitly accepted, and never
+treat a passing canary as proof that real data cannot leak. Note
+`airlock wrap muse` forces contributor mode off for the Muse CLI harness;
+fronting a Contributor lane is a per-harness routing decision in
+`policy.json`, not a global switch.
+
+Verification: `go vet ./...` and `go test ./...` (including `-race`) cover
+synthetic canaries for the forms above, obfuscation variants, read-only-field
+blocking, audit sanitization, and cache behavior. Live checks are synthetic
+only; no real client data is used to prove masking.
+
 ## Limits and OS firewalling
 
 Env-var routing is advisory until the OS blocks direct sockets from agent processes, subprocesses, and unproxied local services.
@@ -238,6 +287,38 @@ Hardcoded `base_url` entries in `~/.config/goose/custom_providers/*.json` and ex
 
 macOS `pf` tables resolve hostnames only at load time, which breaks when Cloudflare or Google rotates Anycast IPs. Pair Airlock with an application-layer firewall such as LuLu or Little Snitch that allows outbound port 443 to cloud LLM domains only for `~/.local/bin/airlock` and blocks direct TCP/UDP 443 from agent binaries. A commented `pf` reference template lives in `deploy/pf-airlock.conf`.
 
+### Masking limits (documented, accepted)
+
+Deterministic masking is best-effort against open-class PII; it is not a
+hard gate and cannot by itself make a trainable lane safe for client data.
+Known limits: names where both words are ordinary dictionary words with no
+lexicon anchor or label context; bare single lowercase names;
+reidentification with an unknown head noun and no org anchor; bare
+`one <role> at <org>` count statements; `version <real IP>` exemption;
+blank-line-split names; base64 blobs shorter than 14 chars and the middle
+of base64 blobs over 128 KiB are not shadow-scanned; a 32-hex string that
+is not structurally a UUID (version/variant nibbles) and carries no
+uuid/guid label passes as a possible MD5 hash; word-form email
+(`jane at acme dot io`) needs a separator/digit in the local part, a
+given-name local part, or non-dictionary local+domain, so plain prose
+shapes pass; percent-encoding nested deeper than 8 levels is not
+shadow-decoded; a single bare name in a `model`/`type`/mime value with no
+pair, label, or entity anchor passes as unknown vocabulary (counted in
+audit); binary payload printable-string scanning covers the first and
+last 64 KiB of extracted printable text, so the middle of a very large
+binary's printable content, compressed archive/document contents
+(deflated zip/PDF streams are not decompressed), and PII rendered as
+pixels (image OCR) are not scanned; a 12-hex object hash passes only
+with an adjacent label (`commit`, `container`, `image`, `build`, `etag`,
+`md5`, `snapshot`, …) or a structured hash key, so an unlabelled second
+hash in a list masks as a possible MAC; place pairs (`Paris, France`)
+pass as geography even if a person shares the name. Fail-closed trades: bare UUID/MAC/IPv4 shapes tokenize
+request/device ids in coding traffic, hex-octet quads mask even in prose,
+and a redact-category finding in a read-only protocol field blocks the
+request instead of forwarding. Protocol-vocabulary fields (`model`/`type`/mime) and unlabelled binary-payload printable strings exempt bare MAC/UUID/IP shapes and high-entropy heuristics (legitimate vocabulary and compressed data contain such tokens), so an identifier placed only there forwards raw. Compensating controls: import known rosters/orgs as
+custom entities, and do not count local NER as coverage unless it is
+required and fail-closed for the lane.
+
 ## License
 
-MIT
+MIT. `internal/detector/words.txt` is a lowercase wordlist derived from Webster's Second (copyright lapsed), embedded as the dictionary brake for bare-name detection; it is not original Airlock code.

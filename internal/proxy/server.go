@@ -421,10 +421,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		opts := schema.Options{
-			BlockSet:  blockSet,
-			RedactSet: redactSet,
-			DivertSet: divertSet,
-			Session:   sess,
+			BlockSet:         blockSet,
+			RedactSet:        redactSet,
+			DivertSet:        divertSet,
+			DivertMultimodal: wf.Mode == config.ModeAuto && !wf.AllowMultimodal,
+			Session:          sess,
 		}
 		sanitized, res, err := schema.InspectAndSanitize(rawBody, reqEng, opts)
 		if err != nil {
@@ -436,6 +437,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if len(res.BlockFindings) > 0 {
 			ruleCounts, catCounts := tallyFindings(res.BlockFindings)
+			for k, v := range res.BlockContexts {
+				ruleCounts["blockctx_"+k] += v
+			}
+			mergeUnknownVocabCounts(ruleCounts, res)
 			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, ruleCounts, catCounts, nil, "sensitive content blocked", start)
 			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_egress_blocked",
 				fmt.Sprintf("Blocked by Airlock [%s/%s]: detected %s (%s). Keep credentials in env vars; route health/identity/finance/accounting workflows to local_only.",
@@ -483,7 +488,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if res.HasMultimodal && !wf.AllowMultimodal {
-			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, nil, nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
+			s.logEvent(p, rt, string(wf.Mode), "block", http.StatusForbidden, unknownVocabCounts(res), nil, res.MultimodalKinds, "multimodal payload blocked on cloud route", start)
 			writeGateError(w, rt.provider, http.StatusForbidden, "airlock_multimodal_blocked",
 				fmt.Sprintf("Blocked by Airlock: multimodal attachments (%s) are not allowed on cloud workflow %q; use a local_only workflow (local oMLX supports vision)", strings.Join(res.MultimodalKinds, ", "), rt.workflow))
 			return
@@ -526,7 +531,16 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	var ruleCounts map[string]int
 	if walkRes != nil && walkRes.RedactedCount > 0 {
 		action = "redact_forward"
-		ruleCounts = walkRes.RedactedRules
+		ruleCounts = make(map[string]int, len(walkRes.RedactedRules))
+		for k, v := range walkRes.RedactedRules {
+			ruleCounts[k] = v
+		}
+	}
+	if walkRes != nil && len(walkRes.UnknownVocabPassed) > 0 {
+		if ruleCounts == nil {
+			ruleCounts = make(map[string]int)
+		}
+		mergeUnknownVocabCounts(ruleCounts, walkRes)
 	}
 	reason := ""
 	if streamErr != nil {
@@ -1063,6 +1077,30 @@ func (s *Server) isAllowedHost(host string) bool {
 	return ok
 }
 
+// mergeUnknownVocabCounts records unknown-but-clean mime/type/model
+// vocabulary that passed scan-and-pass inversion, by kind only. The
+// values themselves never enter the audit log (mime kinds collapse
+// to type/other via schema.SanitizeMimeKind).
+func mergeUnknownVocabCounts(ruleCounts map[string]int, res *schema.WalkResult) {
+	for kind, n := range res.UnknownVocabPassed {
+		switch kind {
+		case "mime", "type", "model":
+			ruleCounts["unknown_vocab_passed_"+kind] += n
+		default:
+			ruleCounts["unknown_vocab_passed_other"] += n
+		}
+	}
+}
+
+func unknownVocabCounts(res *schema.WalkResult) map[string]int {
+	if res == nil || len(res.UnknownVocabPassed) == 0 {
+		return nil
+	}
+	m := make(map[string]int)
+	mergeUnknownVocabCounts(m, res)
+	return m
+}
+
 // sanitizeAuditPath removes dynamic path tails so audit logs never persist sensitive path segments.
 func sanitizeAuditPath(p string) string {
 	switch {
@@ -1081,6 +1119,131 @@ func sanitizeAuditPath(p string) string {
 	default:
 		return "/<redacted-path>"
 	}
+}
+
+// Audit count keys are strict-allowlisted: only known detector rule
+// IDs / category names (detector.KnownAuditKeys), b64:-prefixed forms
+// thereof, custom_entity:<category>, blockctx_<allowlisted context or
+// hashed key>, and already-hashed keys pass verbatim. Anything else —
+// including slug-shaped client strings like x-<name> that a shape regex
+// would pass — is hashed with its length so the audit log stays
+// metadata-only and bounded.
+var auditHashKeyRe = regexp.MustCompile(`^(?:blockctx_)?key_sha256_[0-9a-f]{12}_len\d+$`)
+
+var auditBlockCtxKeys = func() map[string]bool {
+	m := map[string]bool{"__key__": true, "__other__": true}
+	for _, k := range []string{
+		"model", "role", "type", "tool_call_id", "tool_use_id", "call_id",
+		"finish_reason", "stop_reason", "signature", "encrypted_content",
+		"cache_control", "response_format", "encoding_format",
+		"tool_choice", "author", "name", "id", "content", "text",
+		"thinking", "data", "input", "args", "arguments", "response",
+		"metadata", "messages", "tools", "tool_calls", "function",
+		"functionCall", "functionResponse", "functionDeclarations",
+		"system", "prompt", "summary", "reasoning_content", "output",
+		"result", "description", "title", "value", "key", "url", "path",
+		"source", "media_type", "mimeType", "image_url", "file_url",
+		"audio_url", "inlineData", "inline_data", "fileData", "file_data",
+		"mime_type", "mediaType", "content_type", "contentType", "mime",
+	} {
+		m[k] = true
+	}
+	return m
+}()
+
+func auditKeyAllowed(k string) bool {
+	if detector.KnownAuditKeys()[k] || auditHashKeyRe.MatchString(k) {
+		return true
+	}
+	// b64:/b64:b64: prefixed rule IDs from nested decoding.
+	rest := k
+	for strings.HasPrefix(rest, "b64:") {
+		rest = strings.TrimPrefix(rest, "b64:")
+	}
+	if rest != k && detector.KnownAuditKeys()[rest] {
+		return true
+	}
+	if strings.HasPrefix(k, "custom_entity:") {
+		return detector.KnownAuditKeys()[strings.TrimPrefix(k, "custom_entity:")]
+	}
+	if strings.HasPrefix(k, "blockctx_") {
+		return auditBlockCtxKeys[strings.TrimPrefix(k, "blockctx_")]
+	}
+	return false
+}
+
+const maxAuditCountKeys = 64
+
+func sanitizeAuditKey(k string) string {
+	if auditKeyAllowed(k) {
+		return k
+	}
+	sum := sha256.Sum256([]byte(k))
+	return "key_sha256_" + hex.EncodeToString(sum[:6]) + "_len" + fmt.Sprint(len(k))
+}
+
+func sanitizeAuditCounts(in map[string]int) map[string]int {
+	if len(in) == 0 {
+		return in
+	}
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		sk := sanitizeAuditKey(k)
+		if _, ok := out[sk]; !ok && len(out) >= maxAuditCountKeys {
+			sk = "__other__"
+		}
+		out[sk] += v
+	}
+	return out
+}
+
+// Multimodal kinds are allowlisted too: fixed kind vocabulary, or
+// mimeType:/media_type:/data: followed by an allowlisted mime type
+// (schema.SanitizeMimeKind collapses slug subtypes to type/other).
+// Anything else is hashed.
+var auditKindVocab = func() map[string]bool {
+	m := map[string]bool{}
+	for _, k := range []string{
+		"image", "image_url", "input_image", "image_file", "document",
+		"input_file", "input_audio", "audio", "file", "video",
+		"input_video", "base64", "inlineData", "inline_data", "fileData",
+		"file_data", "audio_url", "video_url",
+		"source:url", "source:base64", "source:file",
+	} {
+		m[k] = true
+	}
+	return m
+}()
+
+func sanitizeAuditKind(k string) string {
+	if auditKindVocab[k] {
+		return k
+	}
+	for _, prefix := range []string{"mimeType:", "media_type:", "mime_type:", "data:"} {
+		if strings.HasPrefix(k, prefix) {
+			return prefix + schema.SanitizeMimeKind(strings.TrimPrefix(k, prefix))
+		}
+	}
+	return sanitizeAuditKey(k)
+}
+
+func sanitizeAuditKinds(in []string) []string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, k := range in {
+		sk := sanitizeAuditKind(k)
+		if !seen[sk] {
+			seen[sk] = true
+			out = append(out, sk)
+		}
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Server) logEvent(p *config.Policy, rt routeInfo, mode, action string, status int, rules, cats map[string]int, mm []string, reason string, start time.Time) {
@@ -1109,9 +1272,9 @@ func (s *Server) logEvent(p *config.Policy, rt routeInfo, mode, action string, s
 		Path:          sanitizeAuditPath(rt.upstreamPath),
 		Action:        action,
 		StatusCode:    status,
-		RuleCounts:    rules,
-		CategoryCount: cats,
-		Multimodal:    mm,
+		RuleCounts:    sanitizeAuditCounts(rules),
+		CategoryCount: sanitizeAuditCounts(cats),
+		Multimodal:    sanitizeAuditKinds(mm),
 		Reason:        reason,
 		LatencyMS:     time.Since(start).Milliseconds(),
 	})

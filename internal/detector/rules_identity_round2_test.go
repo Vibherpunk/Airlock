@@ -184,3 +184,52 @@ func TestProseNotMaskedAsNames(t *testing.T) {
 		}
 	}
 }
+
+// Dec 31 2026 canary fails: lowercase non-lexicon name and digit-by-digit
+// spaced SSN must mask; ordinary lowercase prose must not.
+func TestLowercaseRareNameAndDigitSpacedSSN(t *testing.T) {
+	eng := NewEngine(nil, nil)
+	masked := []string{
+		"zebedee quuxworth",
+		"zebedee quuxworth called about the appointment",
+		"quuxworth, zebedee",
+		"zebedee.quuxworth",
+		"zebedee_quuxworth",
+		"jane quuxworth",
+		"4 1 2 3 4 5 6 7 8",
+		"ssn 4 1 2 3 4 5 6 7 8 on file",
+		"4-1-2-3-4-5-6-7-8",
+		"4.1.2.3.4.5.6.7.8",
+	}
+	for _, c := range masked {
+		f := eng.Scan(c)
+		if !hasCategory(f, "person") && !hasCategory(f, CatIdentity) {
+			t.Errorf("MISSED %q: %+v", c, f)
+		}
+	}
+	prose := []string{
+		"the purple elephant crossed the river",
+		"quantum banana bread recipe",
+		"please review the configuration deployment pipeline carefully",
+		"the server restarted after the database migration finished",
+		"happy birthday and welcome home",
+		"check the config, settings and the output, format before merging",
+		"she called about the appointment yesterday morning",
+		"the golden retriever played in the garden",
+		"count 1 2 3 4 5 6 7 8 9 10 slowly",
+		"version 4 1 2 shipped today",
+	}
+	for _, c := range prose {
+		if f := eng.Scan(c); hasCategory(f, "person") {
+			t.Errorf("FALSE POSITIVE person on %q: %+v", c, f)
+		}
+	}
+	// Longer separated digit run must not produce a digit-spaced SSN window.
+	if f := eng.Scan("4 1 2 3 4 5 6 7 8 9"); hasCategory(f, CatIdentity) {
+		for _, x := range f {
+			if x.RuleID == "identity_us_ssn_digit_spaced" {
+				t.Errorf("digit-spaced SSN matched window of longer run: %+v", f)
+			}
+		}
+	}
+}
